@@ -4,6 +4,12 @@ func _init() -> void:
 	print("Libram: starting smoke test")
 	var js = Engine.get_singleton("JavaScript")
 	print("Libram eval 1+2: ", js.eval("1 + 2"))
+	var utf8 = js.eval("'世界 ✓'")
+	print("Libram utf8: ", utf8)
+	if utf8 != "世界 ✓":
+		push_error("Libram UTF-8 round-trip failed")
+		quit(1)
+		return
 	js.set_global("hp", 100)
 	print("Libram global hp*2: ", js.eval("hp * 2"))
 	var vector = js.eval("godot.Vector2(3, 4)")
