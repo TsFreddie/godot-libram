@@ -113,8 +113,11 @@ public:
     bool _handles_global_class_type(const godot::String &p_type) const override;
     godot::Dictionary _get_global_class_name(const godot::String &p_path) const override;
 
+    void set_debug_stack_frames(std::vector<V8Engine::ScriptFrameInfo> frames) { debug_stack_frames_ = std::move(frames); }
+
 private:
     uint64_t last_hot_reload_check_ = 0;
+    uint64_t last_breakpoint_check_ = 0;
     mutable std::vector<V8Engine::ScriptFrameInfo> debug_stack_frames_;
     v8::CpuProfiler *cpu_profiler_ = nullptr;
     v8::CpuProfile *cpu_profile_ = nullptr;

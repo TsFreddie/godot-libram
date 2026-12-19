@@ -2,9 +2,11 @@
 
 #include "svelte_embedded.gen.h"
 #include "ts_bridge.h"
+#include "v8_debugger.h"
 
 #include <godot_cpp/classes/class_db_singleton.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/engine_debugger.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
@@ -272,6 +274,9 @@ bool V8Engine::initialize() {
     context_.Reset(isolate_, context);
     context->Enter();
     build_globals();
+    if (EngineDebugger::get_singleton() != nullptr && EngineDebugger::get_singleton()->is_active()) {
+        V8Debugger::get()->ensure_started(isolate_, context);
+    }
     return true;
 }
 

@@ -7,6 +7,7 @@
 
 #include <godot_cpp/classes/class_db_singleton.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/engine_debugger.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
@@ -827,6 +828,25 @@ void JavaScriptLanguage::_frame() {
     engine->frame();
     // Debug stack frames are only valid for the immediate error/debug event.
     debug_stack_frames_.clear();
+
+    if (EngineDebugger::get_singleton() != nullptr && EngineDebugger::get_singleton()->is_active()) {
+        v8::HandleScope debug_scope(engine->isolate());
+        V8Debugger::get()->ensure_started(engine->isolate(), engine->context());
+        const uint64_t breakpoint_now = Time::get_singleton()->get_ticks_msec();
+        if (breakpoint_now - last_breakpoint_check_ >= 250) {
+            last_breakpoint_check_ = breakpoint_now;
+            std::vector<std::pair<String, int>> breakpoints;
+            for (JavaScriptScript *script : live_scripts) {
+                if (script == nullptr || script->get_path().is_empty()) continue;
+                const String path = script->get_path();
+                const PackedStringArray lines = script->get_source_code().split("\n");
+                for (int line = 1; line <= lines.size(); ++line) {
+                    if (EngineDebugger::get_singleton()->is_breakpoint(line, StringName(path))) breakpoints.emplace_back(path, line);
+                }
+            }
+            V8Debugger::get()->set_godot_breakpoints(breakpoints);
+        }
+    }
 
     // Hot reload is a development feature: enabled in editor and debug builds
     // and off in release exports. Custom loaders can use JavaScript.compile_svelte(..., true).
