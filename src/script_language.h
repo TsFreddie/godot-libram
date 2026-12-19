@@ -114,6 +114,7 @@ public:
     godot::Dictionary _get_global_class_name(const godot::String &p_path) const override;
 
     void set_debug_stack_frames(std::vector<V8Engine::ScriptFrameInfo> frames) { debug_stack_frames_ = std::move(frames); }
+    void sync_debugger_breakpoints();
 
 private:
     uint64_t last_hot_reload_check_ = 0;

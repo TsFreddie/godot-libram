@@ -171,7 +171,8 @@ Godot profiler entries. Per-frame profiling is not implemented yet.
 `src/v8_debugger.*` owns a `v8_inspector::V8Inspector` and one Inspector session.
 Breakpoints set in Godot's debugger are synced to V8 via
 `Debugger.setBreakpointByUrl`; paused call frames are translated back through
-TypeScript source maps and exposed to Godot's debug stack API.
+TypeScript source maps and exposed to Godot's debug stack API. Continue, step
+over, step into and step out are forwarded to the V8 Inspector session.
 Scope/local variable inspection is not implemented yet.
 
 ## Why this is possible (research notes)

@@ -822,6 +822,20 @@ int32_t JavaScriptLanguage::_profiling_get_accumulated_data(ScriptLanguageExtens
 
 // Per-frame (delta) samples are not tracked yet; the accumulated view is populated above.
 int32_t JavaScriptLanguage::_profiling_get_frame_data(ScriptLanguageExtensionProfilingInfo *, int32_t) { return 0; }
+
+void JavaScriptLanguage::sync_debugger_breakpoints() {
+    std::vector<std::pair<String, int>> breakpoints;
+    for (JavaScriptScript *script : live_scripts) {
+        if (script == nullptr || script->get_path().is_empty()) continue;
+        const String path = script->get_path();
+        const PackedStringArray lines = script->get_source_code().split("\n");
+        for (int line = 1; line <= lines.size(); ++line) {
+            if (EngineDebugger::get_singleton()->is_breakpoint(line, StringName(path))) breakpoints.emplace_back(path, line);
+        }
+    }
+    V8Debugger::get()->set_godot_breakpoints(breakpoints);
+}
+
 void JavaScriptLanguage::_frame() {
     if (!V8Engine::is_initialized()) return;
     V8Engine *engine = V8Engine::get();
@@ -835,16 +849,7 @@ void JavaScriptLanguage::_frame() {
         const uint64_t breakpoint_now = Time::get_singleton()->get_ticks_msec();
         if (breakpoint_now - last_breakpoint_check_ >= 250) {
             last_breakpoint_check_ = breakpoint_now;
-            std::vector<std::pair<String, int>> breakpoints;
-            for (JavaScriptScript *script : live_scripts) {
-                if (script == nullptr || script->get_path().is_empty()) continue;
-                const String path = script->get_path();
-                const PackedStringArray lines = script->get_source_code().split("\n");
-                for (int line = 1; line <= lines.size(); ++line) {
-                    if (EngineDebugger::get_singleton()->is_breakpoint(line, StringName(path))) breakpoints.emplace_back(path, line);
-                }
-            }
-            V8Debugger::get()->set_godot_breakpoints(breakpoints);
+            sync_debugger_breakpoints();
         }
     }
 

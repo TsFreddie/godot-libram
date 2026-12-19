@@ -147,6 +147,18 @@ void V8Debugger::runMessageLoopOnPause(int) {
     godot::EngineDebugger *debugger = godot::EngineDebugger::get_singleton();
     if (debugger != nullptr && debugger->is_active()) {
         debugger->script_debug(language, true, false);
+        if (language != nullptr) language->sync_debugger_breakpoints();
+        if (session_ != nullptr) {
+            const int lines_left = debugger->get_lines_left();
+            const int depth = debugger->get_depth();
+            if (lines_left > 0) {
+                if (depth > 0) send_command("Debugger.stepOut");
+                else if (depth == 0) send_command("Debugger.stepOver");
+                else send_command("Debugger.stepInto");
+            } else {
+                send_command("Debugger.resume");
+            }
+        }
     }
     if (language != nullptr) language->set_debug_stack_frames({});
     paused_frames_.clear();
