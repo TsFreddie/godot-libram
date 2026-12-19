@@ -3,6 +3,7 @@
 #include "javascript.h"
 #include "svelte_control.h"
 #include "ts_bridge.h"
+#include "v8_debugger.h"
 
 #include <godot_cpp/classes/class_db_singleton.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -695,7 +696,9 @@ void JavaScriptLanguage::_add_named_global_constant(const StringName &, const Va
 void JavaScriptLanguage::_remove_named_global_constant(const StringName &) {}
 void JavaScriptLanguage::_thread_enter() {}
 void JavaScriptLanguage::_thread_exit() {}
-String JavaScriptLanguage::_debug_get_error() const { return String(); }
+String JavaScriptLanguage::_debug_get_error() const {
+    return V8Engine::is_initialized() ? V8Engine::get()->last_error() : String();
+}
 int32_t JavaScriptLanguage::_debug_get_stack_level_count() const { return static_cast<int32_t>(debug_stack_frames_.size()); }
 int32_t JavaScriptLanguage::_debug_get_stack_level_line(int32_t p_level) const {
     return p_level >= 0 && p_level < static_cast<int32_t>(debug_stack_frames_.size()) ? debug_stack_frames_[p_level].line : 0;
@@ -716,6 +719,7 @@ TypedArray<Dictionary> JavaScriptLanguage::_debug_get_current_stack_info() {
     V8Engine *engine = V8Engine::is_initialized() ? V8Engine::get() : nullptr;
     if (engine == nullptr) return result;
     v8::HandleScope scope(engine->isolate());
+    V8Debugger::get()->ensure_started(engine->isolate(), engine->context());
     debug_stack_frames_ = engine->take_current_stack_info();
     for (const V8Engine::ScriptFrameInfo &frame : debug_stack_frames_) {
         Dictionary item;

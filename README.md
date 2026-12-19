@@ -166,6 +166,12 @@ The `ScriptLanguageExtension` profiling hooks are wired to V8's `CpuProfiler`.
 `_profiling_get_accumulated_data()` returns the sampled top-down call tree as
 Godot profiler entries. Per-frame profiling is not implemented yet.
 
+## Debugger (initial)
+
+`src/v8_debugger.*` owns a `v8_inspector::V8Inspector` and one Inspector session
+and can accept Chrome DevTools Protocol messages. Breakpoint handling, pausing
+and scope/local mapping are not wired to Godot's debugger yet.
+
 ## Why this is possible (research notes)
 
 - **GodotJS is an engine module, not a GDExtension.** Its build instructions
@@ -196,7 +202,7 @@ Godot profiler entries. Per-frame profiling is not implemented yet.
 | Platform | Linux x86_64 only in this checkout; other targets need the matching `libnode.a` (Node publishes macOS/Windows/Android builds too). |
 | Binary size | V8 is huge: this Linux build's stripped `.so` is about 51 MB including the Oxc TypeScript bridge. The full libnode archive is 234 MB before linking. |
 | Startup | V8 platform/isolate initialization adds roughly 100–200 ms on first JavaScript use. |
-| Editor UX | `.js` and `.ts` files can be created, opened and attached; they open in Godot's standard text editor, but there is no JavaScript/TypeScript-specific syntax highlighting, completion or debugger integration yet (the `_debug_*` methods are stubs). |
+| Editor UX | `.js` and `.ts` files can be created, opened and attached; they open in Godot's standard text editor, but there is no JavaScript/TypeScript-specific syntax highlighting or completion yet. Debugger support is an initial V8 Inspector scaffold. |
 | Modules | `export default` works; static `import` supports relative paths (`./lib.js`, `./lib.ts`), `res://` paths, and the built-in `godot` module. Bare npm package specifiers are not resolved. |
 | TypeScript | Oxc transpiles TypeScript but does not type-check it. Only the Godot decorators (`@tool`, `@bind`) are lowered; arbitrary decorators are rejected. |
 | Hot reload | Module-level HMR in editor builds; preserves exported property values, refreshes changed modules and their importers. Constructors are not re-run and module top-level code runs again on reload. |
