@@ -159,6 +159,13 @@ Godot's Debugger Errors panel receives the same frames through
 `ScriptLanguageExtension::_debug_get_current_stack_info()`, so they appear as
 the error's `Stack Trace` rows and jump to the mapped TypeScript line.
 
+## Profiler (initial)
+
+The `ScriptLanguageExtension` profiling hooks are wired to V8's `CpuProfiler`.
+`_profiling_start()` starts a CPU profile, `_profiling_stop()` captures it, and
+`_profiling_get_accumulated_data()` returns the sampled top-down call tree as
+Godot profiler entries. Per-frame profiling is not implemented yet.
+
 ## Why this is possible (research notes)
 
 - **GodotJS is an engine module, not a GDExtension.** Its build instructions

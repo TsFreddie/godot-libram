@@ -12,6 +12,8 @@
 #include <godot_cpp/variant/typed_array.hpp>
 #include <godot_cpp/variant/variant.hpp>
 
+#include <v8-profiler.h>
+
 #include <vector>
 
 namespace libram {
@@ -114,6 +116,10 @@ public:
 private:
     uint64_t last_hot_reload_check_ = 0;
     mutable std::vector<V8Engine::ScriptFrameInfo> debug_stack_frames_;
+    v8::CpuProfiler *cpu_profiler_ = nullptr;
+    v8::CpuProfile *cpu_profile_ = nullptr;
+    bool profiling_ = false;
+    bool profile_native_calls_ = false;
 };
 
 class JavaScriptScript : public godot::ScriptExtension {

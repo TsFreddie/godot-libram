@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <unordered_set>
 
@@ -749,10 +750,55 @@ void JavaScriptLanguage::_reload_tool_script(const Ref<Script> &p_script, bool p
 TypedArray<Dictionary> JavaScriptLanguage::_get_public_functions() const { return TypedArray<Dictionary>(); }
 Dictionary JavaScriptLanguage::_get_public_constants() const { return Dictionary(); }
 TypedArray<Dictionary> JavaScriptLanguage::_get_public_annotations() const { return TypedArray<Dictionary>(); }
-void JavaScriptLanguage::_profiling_start() {}
-void JavaScriptLanguage::_profiling_stop() {}
-void JavaScriptLanguage::_profiling_set_save_native_calls(bool) {}
-int32_t JavaScriptLanguage::_profiling_get_accumulated_data(ScriptLanguageExtensionProfilingInfo *, int32_t) { return 0; }
+void JavaScriptLanguage::_profiling_start() {
+    if (!V8Engine::is_initialized()) return;
+    v8::Isolate *isolate = V8Engine::get()->isolate();
+    if (cpu_profiler_ == nullptr) cpu_profiler_ = v8::CpuProfiler::New(isolate);
+    if (cpu_profiler_ == nullptr) return;
+    if (cpu_profile_ != nullptr) {
+        cpu_profile_->Delete();
+        cpu_profile_ = nullptr;
+    }
+    v8::Local<v8::String> title = v8::String::NewFromUtf8(isolate, "libram", v8::NewStringType::kNormal).ToLocalChecked();
+    cpu_profiler_->StartProfiling(title, v8::CpuProfilingOptions());
+    profiling_ = true;
+}
+
+void JavaScriptLanguage::_profiling_stop() {
+    if (!profiling_ || cpu_profiler_ == nullptr) return;
+    v8::Isolate *isolate = V8Engine::get()->isolate();
+    v8::Local<v8::String> title = v8::String::NewFromUtf8(isolate, "libram", v8::NewStringType::kNormal).ToLocalChecked();
+    cpu_profile_ = cpu_profiler_->StopProfiling(title);
+    profiling_ = false;
+}
+
+void JavaScriptLanguage::_profiling_set_save_native_calls(bool p_enable) { profile_native_calls_ = p_enable; }
+
+int32_t JavaScriptLanguage::_profiling_get_accumulated_data(ScriptLanguageExtensionProfilingInfo *p_info_array, int32_t p_info_max) {
+    if (cpu_profile_ == nullptr || p_info_array == nullptr || p_info_max <= 0) return 0;
+    const int32_t sample_count = cpu_profile_->GetSamplesCount();
+    const uint64_t duration = cpu_profile_->GetEndTime() > cpu_profile_->GetStartTime() ? static_cast<uint64_t>(cpu_profile_->GetEndTime() - cpu_profile_->GetStartTime()) : 0;
+    const uint64_t per_sample = sample_count > 0 ? duration / static_cast<uint64_t>(sample_count) : 0;
+    int32_t count = 0;
+
+    std::function<void(const v8::CpuProfileNode *)> visit = [&](const v8::CpuProfileNode *node) {
+        if (node == nullptr || count >= p_info_max) return;
+        const String function_name = node->GetFunctionNameStr() != nullptr ? String(node->GetFunctionNameStr()) : String("(anonymous)");
+        const String source = node->GetScriptResourceNameStr() != nullptr ? String(node->GetScriptResourceNameStr()) : String();
+        String signature = function_name;
+        if (!source.is_empty()) signature += String(" (") + source + String(":") + String::num_int64(node->GetLineNumber()) + String(")");
+        ScriptLanguageExtensionProfilingInfo &info = p_info_array[count++];
+        info.signature = StringName(signature);
+        info.call_count = node->GetHitCount();
+        info.self_time = static_cast<uint64_t>(node->GetHitCount()) * per_sample;
+        info.total_time = info.self_time;
+        for (int index = 0; index < node->GetChildrenCount() && count < p_info_max; ++index) visit(node->GetChild(index));
+    };
+    visit(cpu_profile_->GetTopDownRoot());
+    return count;
+}
+
+// Per-frame (delta) samples are not tracked yet; the accumulated view is populated above.
 int32_t JavaScriptLanguage::_profiling_get_frame_data(ScriptLanguageExtensionProfilingInfo *, int32_t) { return 0; }
 void JavaScriptLanguage::_frame() {
     if (!V8Engine::is_initialized()) return;
