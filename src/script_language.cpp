@@ -722,6 +722,7 @@ TypedArray<Dictionary> JavaScriptLanguage::_debug_get_current_stack_info() {
     V8Debugger::get()->ensure_started(engine->isolate(), engine->context());
     debug_stack_frames_ = engine->take_current_stack_info();
     for (const V8Engine::ScriptFrameInfo &frame : debug_stack_frames_) {
+        if (frame.file.is_empty() || frame.file == "res://") continue;
         Dictionary item;
         item["file"] = frame.file;
         item["func"] = frame.function;
@@ -824,6 +825,8 @@ void JavaScriptLanguage::_frame() {
     if (!V8Engine::is_initialized()) return;
     V8Engine *engine = V8Engine::get();
     engine->frame();
+    // Debug stack frames are only valid for the immediate error/debug event.
+    debug_stack_frames_.clear();
 
     // Hot reload is a development feature: enabled in editor and debug builds
     // and off in release exports. Custom loaders can use JavaScript.compile_svelte(..., true).
