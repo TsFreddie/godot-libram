@@ -1,4 +1,5 @@
 # builds
+.godot/
 build/
 tsbridge/target/
 node_modules/
