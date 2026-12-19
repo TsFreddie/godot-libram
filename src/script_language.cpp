@@ -44,7 +44,7 @@ v8::Local<v8::String> v8str(v8::Isolate *isolate, const String &text) {
 
 String v8_to_string(v8::Isolate *isolate, v8::Local<v8::Value> value) {
     v8::String::Utf8Value utf8(isolate, value);
-    return *utf8 == nullptr ? String() : String(*utf8);
+    return *utf8 == nullptr ? String() : String::utf8(*utf8, utf8.length());
 }
 
 bool get_string_property(v8::Local<v8::Context> context, v8::Local<v8::Object> object, const char *name, String *out) {

@@ -124,7 +124,7 @@ String godot_string(v8::Isolate *isolate, v8::Local<v8::Value> value) {
     if (value.IsEmpty() || value->IsNull() || value->IsUndefined()) return String();
     v8::String::Utf8Value utf8(isolate, value);
     if (*utf8 == nullptr) return String();
-    return String(*utf8);
+    return String::utf8(*utf8, utf8.length());
 }
 
 std::string std_string(v8::Isolate *isolate, v8::Local<v8::Value> value) {
