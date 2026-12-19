@@ -781,8 +781,17 @@ void JavaScriptLanguage::_profiling_stop() {
 void JavaScriptLanguage::_profiling_set_save_native_calls(bool p_enable) { profile_native_calls_ = p_enable; }
 
 int32_t JavaScriptLanguage::_profiling_get_accumulated_data(ScriptLanguageExtensionProfilingInfo *p_info_array, int32_t p_info_max) {
-    if (cpu_profile_ == nullptr || p_info_array == nullptr || p_info_max <= 0) return 0;
-    v8::HandleScope scope(V8Engine::get()->isolate());
+    if (p_info_array == nullptr || p_info_max <= 0) return 0;
+    v8::Isolate *isolate = V8Engine::get()->isolate();
+    v8::HandleScope scope(isolate);
+    if (cpu_profile_ == nullptr && profiling_ && cpu_profiler_ != nullptr) {
+        // Godot's local profiler requests accumulated data before calling
+        // profiling_stop(); materialize the in-progress profile here.
+        v8::Local<v8::String> title = v8::String::NewFromUtf8(isolate, "libram", v8::NewStringType::kNormal).ToLocalChecked();
+        cpu_profile_ = cpu_profiler_->StopProfiling(title);
+        profiling_ = false;
+    }
+    if (cpu_profile_ == nullptr) return 0;
     const int32_t sample_count = cpu_profile_->GetSamplesCount();
     const uint64_t duration = cpu_profile_->GetEndTime() > cpu_profile_->GetStartTime() ? static_cast<uint64_t>(cpu_profile_->GetEndTime() - cpu_profile_->GetStartTime()) : 0;
     const uint64_t per_sample = sample_count > 0 ? duration / static_cast<uint64_t>(sample_count) : 0;
@@ -790,10 +799,14 @@ int32_t JavaScriptLanguage::_profiling_get_accumulated_data(ScriptLanguageExtens
 
     std::function<void(const v8::CpuProfileNode *)> visit = [&](const v8::CpuProfileNode *node) {
         if (node == nullptr || count >= p_info_max) return;
-        const String function_name = node->GetFunctionNameStr() != nullptr ? String(node->GetFunctionNameStr()) : String("(anonymous)");
+        String function_name = node->GetFunctionNameStr() != nullptr ? String(node->GetFunctionNameStr()) : String("(anonymous)");
+        if (function_name.is_empty()) function_name = "(anonymous)";
         const String source = node->GetScriptResourceNameStr() != nullptr ? String(node->GetScriptResourceNameStr()) : String();
-        String signature = function_name;
-        if (!source.is_empty()) signature += String(" (") + source + String(":") + String::num_int64(node->GetLineNumber()) + String(")");
+        if (source.is_empty()) {
+            for (int index = 0; index < node->GetChildrenCount() && count < p_info_max; ++index) visit(node->GetChild(index));
+            return;
+        }
+        const String signature = source + String("::") + String::num_int64(node->GetLineNumber()) + String("::") + function_name;
         ScriptLanguageExtensionProfilingInfo &info = p_info_array[count++];
         info.signature = StringName(signature);
         info.call_count = node->GetHitCount();
