@@ -1,0 +1,22 @@
+[package]
+name = "libram_tsbridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+oxc_allocator = "0.146.0"
+oxc_ast = "0.146.0"
+oxc_codegen = { version = "0.146.0", features = ["sourcemap"] }
+oxc_parser = "0.146.0"
+oxc_semantic = "0.146.0"
+oxc_span = "0.146.0"
+oxc_transformer = "0.146.0"
+oxc_sourcemap = "8.1.2"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"

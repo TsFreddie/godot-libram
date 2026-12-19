@@ -1,0 +1,4 @@
+# builds
+build/
+tsbridge/target/
+node_modules/
