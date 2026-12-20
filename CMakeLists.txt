@@ -111,7 +111,7 @@ endif()
 
 if(WIN32)
     # V8's Windows build and Rust's standard library need these system libraries.
-    target_link_libraries(libram PRIVATE winmm dbghelp ntdll synchronize userenv ws2_32 advapi32 bcrypt ole32)
+    target_link_libraries(libram PRIVATE winmm dbghelp ntdll synchronization userenv ws2_32 advapi32 bcrypt ole32)
 endif()
 # V8 is built without RTTI; compile the V8 wrapper TU without RTTI to match
 # its ABI (and silence the compiler mismatch).
