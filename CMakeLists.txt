@@ -71,10 +71,22 @@ file(GLOB Libram_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cp
 # separate runtime dependency.
 set(TSBRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tsbridge")
 set(TSBRIDGE_TARGET_DIR "${CMAKE_BINARY_DIR}/tsbridge-target")
-set(TSBRIDGE_LIB "${TSBRIDGE_TARGET_DIR}/release/liblibram_tsbridge.a")
+set(LIBRAM_RUST_TARGET "" CACHE STRING "Rust target triple for the tsbridge crate (for cross builds)")
+if(WIN32)
+    set(TSBRIDGE_FILE_NAME "libram_tsbridge.lib")
+else()
+    set(TSBRIDGE_FILE_NAME "liblibram_tsbridge.a")
+endif()
+if(LIBRAM_RUST_TARGET)
+    set(TSBRIDGE_LIB "${TSBRIDGE_TARGET_DIR}/${LIBRAM_RUST_TARGET}/release/${TSBRIDGE_FILE_NAME}")
+    set(TSBRIDGE_BUILD_TARGET --target "${LIBRAM_RUST_TARGET}")
+else()
+    set(TSBRIDGE_LIB "${TSBRIDGE_TARGET_DIR}/release/${TSBRIDGE_FILE_NAME}")
+    set(TSBRIDGE_BUILD_TARGET "")
+endif()
 add_custom_command(
     OUTPUT "${TSBRIDGE_LIB}"
-    COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${TSBRIDGE_TARGET_DIR} cargo build --release --manifest-path "${TSBRIDGE_DIR}/Cargo.toml"
+    COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${TSBRIDGE_TARGET_DIR} cargo build --release --manifest-path "${TSBRIDGE_DIR}/Cargo.toml" ${TSBRIDGE_BUILD_TARGET}
     DEPENDS "${TSBRIDGE_DIR}/Cargo.toml" "${TSBRIDGE_DIR}/Cargo.lock" "${TSBRIDGE_DIR}/src/lib.rs"
     COMMENT "Building Oxc TypeScript bridge"
     VERBATIM
