@@ -6,8 +6,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
-    # The Win64MD wee8.lib in the backend-v8 archive is built with /MD.
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+    # Win64MD's wee8.lib is built with /MD; the Win32 wee8.lib is /MT.
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+    else()
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    endif()
 endif()
 find_package(Threads REQUIRED)
 
