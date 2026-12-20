@@ -21,6 +21,7 @@ TESTS=(
   libram_ts_hot_reload_runner.gd
   libram_new_constructor_runner.gd
   libram_dynamic_import_runner.gd
+  libram_worker_test.gd
 )
 
 failed=0

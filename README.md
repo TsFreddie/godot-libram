@@ -142,6 +142,42 @@ Known HMR limits: module top-level code runs again on reload, constructors are
 not re-executed for existing objects, and changing the Godot base class of a
 live script is rejected. Those are the same class of limits as typical HMR.
 
+## Worker threads
+
+`new Worker("res://path/to/module.js")` starts the module in its own `v8::Isolate`
+on a dedicated OS thread. It has a separate `globalThis` and module cache.
+
+This is a Worker-shaped subset, not the full Web Worker specification. It accepts
+`res://` paths, relative paths, and `data:` URLs; `postMessage(value, transfer)`
+supports `ArrayBuffer` transfers; and `message`/`error` listeners (including
+`removeEventListener`) exist. There is no `URL`/options argument, no
+`MessagePort`/`MessageChannel`, no Blob URL, no nested worker, and no classic
+script mode; event objects are plain `{data}` / `{message, ...}` objects, not
+`MessageEvent` instances.
+
+```ts
+// main thread
+const worker = new Worker("res://workers/search.ts");
+worker.onmessage = (event) => console.log(event.data);
+worker.postMessage({ query: "hello" });
+worker.terminate();
+```
+
+```ts
+// res://workers/search.ts — runs on the worker thread
+self.onmessage = (event) => self.postMessage(search(event.data.query));
+```
+
+- `worker.postMessage(value, transfer?)` / `worker.onmessage`, `worker.addEventListener("message", fn)`,
+  `worker.removeEventListener("message", fn)`, `worker.onerror`, and the corresponding
+  worker-side `self.*`; in the worker, `self.onmessage`, `self.postMessage` and `self.addEventListener("message", fn)`.
+- Messages use V8 structured clone: plain data is copied; functions, closures,
+  Promises, class instances and Godot objects cannot be sent. `SharedArrayBuffer`
+  is shared by both isolates (use `Atomics` for synchronization); passing an
+  `ArrayBuffer` in the transfer list moves its storage and detaches the source.
+- The normal `godot` module is available in workers. Thread-safety is the
+  caller's responsibility, the same as GDScript (the scene tree is not thread-safe).
+
 ## Debug stack traces
 
 In editor and debug builds, uncaught JavaScript exceptions include the V8 stack
@@ -209,7 +245,7 @@ Scope/local variable inspection is not implemented yet.
 | Modules | `export default` works; static `import` supports relative paths (`./lib.js`, `./lib.ts`), `res://` paths, and the built-in `godot` module. Bare npm package specifiers are not resolved. |
 | TypeScript | Oxc transpiles TypeScript but does not type-check it. Only the Godot decorators (`@tool`, `@bind`) are lowered; arbitrary decorators are rejected. |
 | Hot reload | Module-level HMR in editor builds; preserves exported property values, refreshes changed modules and their importers. Constructors are not re-run and module top-level code runs again on reload. |
-| Threading | JavaScript runs on Godot's main thread only. |
+| Threading | Main thread by default; `Worker` runs a module in its own isolate on a worker thread. Thread-safety is the caller's responsibility (same as GDScript). See [docs/multithreading.md](docs/multithreading.md). |
 | Security | JavaScript gets full Godot API access through `godot` — it is **not a sandbox**. Do not treat it as safe for untrusted mods without a separate permission layer. |
 | Export | The extension itself exports with the project; Godot's known GDExtension-script export dependency issue (#119702) can require an explicit `include_filter`/export plugin for `.js` files. |
 

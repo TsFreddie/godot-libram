@@ -60,7 +60,10 @@ target_link_libraries(libram PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 if(UNIX AND NOT APPLE)
     target_link_libraries(libram PRIVATE pthread dl m)
 endif()
+# v8::ValueSerializer::Delegate has no exported RTTI in libnode; compile only
+# the V8 wrapper TU without RTTI to match its ABI.
 target_compile_options(libram PRIVATE -fvisibility=hidden -fno-omit-frame-pointer)
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/v8_engine.cpp" PROPERTIES COMPILE_OPTIONS "-fno-rtti")
 set_target_properties(libram PROPERTIES
     OUTPUT_NAME "liblibram.linux.x64"
     PREFIX ""
@@ -73,4 +76,4 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/addon/libram.gdextension" DESTINATION
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/addon/libs/" DESTINATION libs)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/node-LICENSE" DESTINATION licenses)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/oxc-LICENSE" DESTINATION licenses)
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/typings/godot.d.ts" DESTINATION typings)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/typings/godot.d.ts" "${CMAKE_CURRENT_SOURCE_DIR}/typings/libram.d.ts" DESTINATION typings)

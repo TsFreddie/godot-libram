@@ -25,6 +25,13 @@ public:
     static void shutdown();
     static bool is_initialized();
     static bool is_hot_reload_enabled();
+    // Worker runtime support. create_worker() creates a fresh V8Engine whose
+    // isolate/context are owned by the calling worker thread; poll_workers()
+    // drains messages from worker threads (main engine only).
+    static V8Engine *create_worker();
+    static void destroy_worker(V8Engine *engine);
+    static void poll_workers();
+    static void stop_all_workers();
 
     v8::Isolate *isolate() const { return isolate_; }
     v8::Local<v8::Context> context() const { return context_.Get(isolate_); }
@@ -120,6 +127,9 @@ private:
     ~V8Engine();
 
     bool initialize();
+    bool initialize_worker();
+    void dispose_worker();
+    void install_worker_bindings();
     void build_globals();
     void install_godot_object();
     void install_console();

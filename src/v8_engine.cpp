@@ -41,7 +41,11 @@
 #include <libplatform/libplatform.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <unordered_set>
 
@@ -74,9 +78,9 @@ public:
         r_call_error.error = GDEXTENSION_CALL_ERROR_INVALID_METHOD;
         r_call_error.argument = 0;
         r_call_error.expected = 0;
-        V8Engine *engine = V8Engine::get();
+        V8Engine *engine = isolate_ == nullptr ? nullptr : static_cast<V8Engine *>(isolate_->GetData(0));
         if (engine == nullptr) return;
-        v8::Isolate *isolate = engine->isolate();
+        v8::Isolate *isolate = isolate_;
         v8::HandleScope scope(isolate);
         v8::Context::Scope context_scope(engine->context());
         std::vector<v8::Local<v8::Value>> argv;
@@ -175,6 +179,393 @@ bool read_module_source(const String &path, String *out_source) {
     return true;
 }
 
+
+V8Engine *engine_from_isolate(v8::Isolate *isolate) {
+    return isolate == nullptr ? nullptr : static_cast<V8Engine *>(isolate->GetData(0));
+}
+
+V8Engine *current_engine() {
+    return engine_from_isolate(v8::Isolate::GetCurrent());
+}
+
+bool enable_shared_array_buffer(v8::Local<v8::Context>) { return true; }
+
+struct WorkerMessage {
+    std::vector<uint8_t> bytes;
+    std::vector<std::shared_ptr<v8::BackingStore>> shared_buffers;
+    std::vector<std::shared_ptr<v8::BackingStore>> transferred_buffers;
+    bool is_error = false;
+    std::string error_message;
+};
+
+struct WorkerState {
+    int id = 0;
+    std::string path;
+    std::string source;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<WorkerMessage> to_worker;
+    std::deque<WorkerMessage> to_main;
+    bool stop_requested = false;
+    bool finished = false;
+    std::atomic<v8::Isolate *> isolate{nullptr};
+    v8::Global<v8::Object> owner; // the main-thread Worker object
+    std::vector<v8::Global<v8::Function>> main_listeners;
+    std::vector<v8::Global<v8::Function>> main_error_listeners;
+    std::vector<v8::Global<v8::Function>> worker_listeners;
+    std::vector<v8::Global<v8::Function>> worker_error_listeners;
+};
+
+std::mutex g_worker_map_mutex;
+std::unordered_map<int, std::shared_ptr<WorkerState>> g_worker_states;
+int g_next_worker_id = 1;
+
+void worker_thread_main(std::shared_ptr<WorkerState> state);
+
+std::shared_ptr<WorkerState> worker_by_id(int id) {
+    std::lock_guard<std::mutex> lock(g_worker_map_mutex);
+    auto it = g_worker_states.find(id);
+    return it == g_worker_states.end() ? std::shared_ptr<WorkerState>() : it->second;
+}
+
+class WorkerSerializerDelegate final : public v8::ValueSerializer::Delegate {
+public:
+    explicit WorkerSerializerDelegate(v8::Isolate *isolate) : isolate_(isolate) {}
+
+    void ThrowDataCloneError(v8::Local<v8::String> message) override {
+        isolate_->ThrowException(v8::Exception::Error(message));
+    }
+
+    v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate *, v8::Local<v8::SharedArrayBuffer> shared_array_buffer) override {
+        std::shared_ptr<v8::BackingStore> store = shared_array_buffer->GetBackingStore();
+        for (size_t index = 0; index < shared_buffers.size(); ++index) {
+            if (shared_buffers[index].get() == store.get()) return v8::Just(static_cast<uint32_t>(index));
+        }
+        shared_buffers.push_back(std::move(store));
+        return v8::Just(static_cast<uint32_t>(shared_buffers.size() - 1));
+    }
+
+    std::vector<std::shared_ptr<v8::BackingStore>> shared_buffers;
+
+private:
+    v8::Isolate *isolate_;
+};
+
+class WorkerDeserializerDelegate final : public v8::ValueDeserializer::Delegate {
+public:
+    explicit WorkerDeserializerDelegate(std::vector<std::shared_ptr<v8::BackingStore>> shared) : shared_buffers(std::move(shared)) {}
+
+    v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(v8::Isolate *isolate, uint32_t id) override {
+        if (id >= shared_buffers.size()) return v8::MaybeLocal<v8::SharedArrayBuffer>();
+        return v8::SharedArrayBuffer::New(isolate, shared_buffers[id]);
+    }
+
+private:
+    std::vector<std::shared_ptr<v8::BackingStore>> shared_buffers;
+};
+
+bool serialize_worker_value(V8Engine *engine, v8::Local<v8::Value> value, v8::Local<v8::Value> transfer, WorkerMessage *message) {
+    v8::Isolate *isolate = engine->isolate();
+    v8::Local<v8::Context> context = engine->context();
+    v8::HandleScope scope(isolate);
+    WorkerSerializerDelegate delegate(isolate);
+    v8::ValueSerializer serializer(isolate, &delegate);
+    serializer.WriteHeader();
+
+    std::vector<v8::Local<v8::ArrayBuffer>> transfer_buffers;
+    if (!transfer.IsEmpty() && transfer->IsArray()) {
+        v8::Local<v8::Array> array = transfer.As<v8::Array>();
+        for (uint32_t index = 0; index < array->Length(); ++index) {
+            v8::Local<v8::Value> item;
+            if (!array->Get(context, index).ToLocal(&item) || !item->IsArrayBuffer()) {
+                isolate->ThrowException(v8::Exception::TypeError(v8str(isolate, "Worker.postMessage transfer list only supports ArrayBuffer")));
+                return false;
+            }
+            v8::Local<v8::ArrayBuffer> buffer = item.As<v8::ArrayBuffer>();
+            serializer.TransferArrayBuffer(index, buffer);
+            message->transferred_buffers.push_back(buffer->GetBackingStore());
+            transfer_buffers.push_back(buffer);
+        }
+    }
+
+    v8::Maybe<bool> wrote = serializer.WriteValue(context, value);
+    if (wrote.IsNothing() || !wrote.FromJust()) return false;
+    auto [data, size] = serializer.Release();
+    if (size > 0) message->bytes.assign(data, data + size);
+    delegate.FreeBufferMemory(data);
+    message->shared_buffers = std::move(delegate.shared_buffers);
+    for (v8::Local<v8::ArrayBuffer> &buffer : transfer_buffers) {
+        v8::Maybe<bool> detached = buffer->Detach(v8::Local<v8::Value>());
+        (void)detached;
+    }
+    return true;
+}
+
+bool deserialize_worker_value(V8Engine *engine, const WorkerMessage &message, v8::Local<v8::Value> *out) {
+    v8::Isolate *isolate = engine->isolate();
+    // Caller owns the active HandleScope: the returned Local must outlive this call.
+    WorkerDeserializerDelegate delegate(message.shared_buffers);
+    v8::ValueDeserializer deserializer(isolate, message.bytes.data(), message.bytes.size(), &delegate);
+    for (size_t index = 0; index < message.transferred_buffers.size(); ++index) {
+        v8::Local<v8::ArrayBuffer> buffer = v8::ArrayBuffer::New(isolate, message.transferred_buffers[index]);
+        deserializer.TransferArrayBuffer(static_cast<uint32_t>(index), buffer);
+    }
+    v8::Maybe<bool> header = deserializer.ReadHeader(engine->context());
+    if (header.IsNothing() || !header.FromJust()) return false;
+    v8::Local<v8::Value> value;
+    if (!deserializer.ReadValue(engine->context()).ToLocal(&value)) return false;
+    *out = value;
+    return true;
+}
+
+v8::Local<v8::Object> make_worker_event(v8::Isolate *isolate, v8::Local<v8::Value> data) {
+    v8::Local<v8::Context> context = isolate->GetCurrentContext();
+    v8::Local<v8::Object> event = v8::Object::New(isolate);
+    event->CreateDataProperty(context, v8str(isolate, "data"), data).Check();
+    return event;
+}
+
+v8::Local<v8::Object> make_worker_error_event(v8::Isolate *isolate, const std::string &message) {
+    v8::Local<v8::Context> context = isolate->GetCurrentContext();
+    v8::Local<v8::Object> event = v8::Object::New(isolate);
+    event->CreateDataProperty(context, v8str(isolate, "message"), v8str(isolate, message.c_str())).Check();
+    event->CreateDataProperty(context, v8str(isolate, "filename"), v8str(isolate, "")).Check();
+    event->CreateDataProperty(context, v8str(isolate, "lineno"), v8::Integer::New(isolate, 0)).Check();
+    event->CreateDataProperty(context, v8str(isolate, "colno"), v8::Integer::New(isolate, 0)).Check();
+    event->CreateDataProperty(context, v8str(isolate, "error"), v8::Exception::Error(v8str(isolate, message.c_str()))).Check();
+    return event;
+}
+
+void worker_queue_error(WorkerState *state, const String &message) {
+    WorkerMessage error;
+    error.is_error = true;
+    error.error_message = message.utf8().get_data();
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->to_main.push_back(std::move(error));
+    }
+    state->cv.notify_one();
+}
+
+void listener_add(std::vector<v8::Global<v8::Function>> &listeners, v8::Isolate *isolate, v8::Local<v8::Function> function) {
+    for (v8::Global<v8::Function> &listener : listeners) {
+        if (listener.Get(isolate)->StrictEquals(function)) return;
+    }
+    listeners.emplace_back(isolate, function);
+}
+
+void listener_remove(std::vector<v8::Global<v8::Function>> &listeners, v8::Isolate *isolate, v8::Local<v8::Function> function) {
+    for (size_t index = 0; index < listeners.size(); ++index) {
+        if (listeners[index].Get(isolate)->StrictEquals(function)) {
+            listeners.erase(listeners.begin() + index);
+            return;
+        }
+    }
+}
+
+static int hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static std::string percent_decode(const std::string &in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            int hi = hex_value(in[i + 1]);
+            int lo = hex_value(in[i + 2]);
+            if (hi >= 0 && lo >= 0) { out.push_back(static_cast<char>((hi << 4) | lo)); i += 2; continue; }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+static std::string base64_decode(const std::string &in) {
+    static const signed char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    (void)table;
+    std::string out;
+    int value = 0, bits = -8;
+    for (unsigned char c : in) {
+        int index = -1;
+        if (c >= 'A' && c <= 'Z') index = c - 'A';
+        else if (c >= 'a' && c <= 'z') index = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') index = c - '0' + 52;
+        else if (c == '+' || c == '-') index = 62;
+        else if (c == '/' || c == '_') index = 63;
+        else continue;
+        value = (value << 6) | index;
+        bits += 6;
+        if (bits >= 0) { out.push_back(static_cast<char>((value >> bits) & 0xFF)); bits -= 8; }
+    }
+    return out;
+}
+
+static bool decode_worker_data_url(const String &url, String *out_source, bool *out_typescript) {
+    std::string raw = url.utf8().get_data();
+    if (raw.rfind("data:", 0) != 0) return false;
+    size_t comma = raw.find(',');
+    if (comma == std::string::npos) return false;
+    std::string meta = raw.substr(5, comma - 5);
+    std::string payload = raw.substr(comma + 1);
+    bool is_base64 = meta.find(";base64") != std::string::npos;
+    std::string bytes = is_base64 ? base64_decode(payload) : percent_decode(payload);
+    if (out_typescript != nullptr) *out_typescript = meta.find("typescript") != std::string::npos || meta.find("ts") != std::string::npos;
+    *out_source = String::utf8(bytes.data(), static_cast<int>(bytes.size()));
+    return true;
+}
+
+static String resolve_worker_entry_path(v8::Isolate *isolate, const String &specifier) {
+    String spec = specifier.strip_edges();
+    if (spec.begins_with("res://") || spec.begins_with("user://")) return spec.simplify_path();
+    if (spec.begins_with("./") || spec.begins_with("../")) {
+        v8::Local<v8::String> current = v8::StackTrace::CurrentScriptNameOrSourceURL(isolate);
+        String from = V8Engine::from_v8_string(isolate, current);
+        String base = from.get_base_dir();
+        if (!base.is_empty()) return base.path_join(spec).simplify_path();
+    }
+    return spec;
+}
+
+std::shared_ptr<WorkerState> worker_from_receiver(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    v8::Local<v8::Value> id_value;
+    if (!info.This()->Get(info.GetIsolate()->GetCurrentContext(), v8str(info.GetIsolate(), "__libram_worker_id")).ToLocal(&id_value) || !id_value->IsInt32()) return std::shared_ptr<WorkerState>();
+    return worker_by_id(id_value.As<v8::Int32>()->Value());
+}
+
+void worker_constructor_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    v8::Isolate *isolate = info.GetIsolate();
+    v8::Local<v8::Context> context = isolate->GetCurrentContext();
+    if (!info.IsConstructCall() || info.Length() < 1) {
+        isolate->ThrowException(v8::Exception::TypeError(v8str(isolate, "Worker requires a module path: new Worker(\"res://...\")")));
+        return;
+    }
+    v8::Local<v8::Value> path_value = info[0];
+    if (!path_value->IsString() && !path_value->ToString(context).ToLocal(&path_value)) return;
+    const String spec = godot_string(isolate, path_value);
+
+    String source;
+    String path = spec;
+    bool is_data = spec.begins_with("data:");
+    bool is_typescript = false;
+    if (is_data) {
+        if (!decode_worker_data_url(spec, &source, &is_typescript) || source.is_empty()) {
+            isolate->ThrowException(v8::Exception::SyntaxError(v8str(isolate, "Libram: invalid data URL for Worker")));
+            return;
+        }
+    } else {
+        path = resolve_worker_entry_path(isolate, spec);
+        source = FileAccess::get_file_as_string(path);
+        if (source.is_empty()) {
+            isolate->ThrowException(v8::Exception::Error(v8str(isolate, String("Libram: worker module not found: ") + path)));
+            return;
+        }
+    }
+
+    auto state = std::make_shared<WorkerState>();
+    {
+        std::lock_guard<std::mutex> lock(g_worker_map_mutex);
+        state->id = g_next_worker_id++;
+        g_worker_states[state->id] = state;
+    }
+    if (is_data) path = String("data:worker-") + String(std::to_string(state->id).c_str()) + (is_typescript ? ".ts" : ".js");
+    state->path = path.utf8().get_data();
+    state->source = source.utf8().get_data();
+    state->owner.Reset(isolate, info.This());
+    info.This()->Set(context, v8str(isolate, "__libram_worker_id"), v8::Integer::New(isolate, state->id)).Check();
+    std::thread([state]() { worker_thread_main(state); }).detach();
+}
+
+void worker_post_message_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    if (info.Length() < 1) return;
+    auto state = worker_from_receiver(info);
+    if (state == nullptr) return;
+    V8Engine *engine = engine_from_isolate(info.GetIsolate());
+    if (engine == nullptr) return;
+    WorkerMessage message;
+    v8::Local<v8::Value> transfer;
+    if (info.Length() > 1) transfer = info[1];
+    if (!serialize_worker_value(engine, info[0], transfer, &message)) return;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->to_worker.push_back(std::move(message));
+    }
+    state->cv.notify_one();
+}
+
+void worker_terminate_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    auto state = worker_from_receiver(info);
+    if (state == nullptr) return;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->stop_requested = true;
+    }
+    v8::Isolate *isolate = state->isolate.load();
+    if (isolate != nullptr) isolate->TerminateExecution();
+    state->cv.notify_all();
+}
+
+
+void worker_add_event_listener_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    if (info.Length() < 2 || !info[0]->IsString() || !info[1]->IsFunction()) return;
+    auto state = worker_from_receiver(info);
+    if (state == nullptr) return;
+    String type = godot_string(info.GetIsolate(), info[0]);
+    if (type == "message") listener_add(state->main_listeners, info.GetIsolate(), info[1].As<v8::Function>());
+    else if (type == "error") listener_add(state->main_error_listeners, info.GetIsolate(), info[1].As<v8::Function>());
+}
+
+void worker_self_add_event_listener_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    if (info.Length() < 2 || !info[0]->IsString() || !info[1]->IsFunction()) return;
+    v8::Isolate *isolate = info.GetIsolate();
+    WorkerState *state = static_cast<WorkerState *>(isolate->GetData(1));
+    if (state == nullptr) return;
+    String type = godot_string(isolate, info[0]);
+    if (type == "message") listener_add(state->worker_listeners, isolate, info[1].As<v8::Function>());
+    else if (type == "error") listener_add(state->worker_error_listeners, isolate, info[1].As<v8::Function>());
+}
+
+void worker_remove_event_listener_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    if (info.Length() < 2 || !info[0]->IsString() || !info[1]->IsFunction()) return;
+    auto state = worker_from_receiver(info);
+    if (state == nullptr) return;
+    String type = godot_string(info.GetIsolate(), info[0]);
+    if (type == "message") listener_remove(state->main_listeners, info.GetIsolate(), info[1].As<v8::Function>());
+    else if (type == "error") listener_remove(state->main_error_listeners, info.GetIsolate(), info[1].As<v8::Function>());
+}
+
+void worker_self_remove_event_listener_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    if (info.Length() < 2 || !info[0]->IsString() || !info[1]->IsFunction()) return;
+    v8::Isolate *isolate = info.GetIsolate();
+    WorkerState *state = static_cast<WorkerState *>(isolate->GetData(1));
+    if (state == nullptr) return;
+    String type = godot_string(isolate, info[0]);
+    if (type == "message") listener_remove(state->worker_listeners, isolate, info[1].As<v8::Function>());
+    else if (type == "error") listener_remove(state->worker_error_listeners, isolate, info[1].As<v8::Function>());
+}
+
+void worker_self_post_message_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    if (info.Length() < 1) return;
+    v8::Isolate *isolate = info.GetIsolate();
+    V8Engine *engine = engine_from_isolate(isolate);
+    WorkerState *state = static_cast<WorkerState *>(isolate->GetData(1));
+    if (engine == nullptr || state == nullptr) return;
+    WorkerMessage message;
+    v8::Local<v8::Value> transfer;
+    if (info.Length() > 1) transfer = info[1];
+    if (!serialize_worker_value(engine, info[0], transfer, &message)) return;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->to_main.push_back(std::move(message));
+    }
+    state->cv.notify_one();
+}
+
+void worker_thread_main(std::shared_ptr<WorkerState> state);
+
 } // namespace
 
 struct V8Engine::MethodTarget {
@@ -261,6 +652,8 @@ bool V8Engine::initialize() {
         UtilityFunctions::push_error("Libram: failed to create an isolate");
         return false;
     }
+    isolate_->SetData(0, this);
+    isolate_->SetSharedArrayBufferConstructorEnabledCallback(enable_shared_array_buffer);
 
     isolate_->Enter();
     isolate_->SetHostImportModuleDynamicallyCallback(host_import_module_dynamically_callback);
@@ -274,6 +667,7 @@ bool V8Engine::initialize() {
     context_.Reset(isolate_, context);
     context->Enter();
     build_globals();
+    install_worker_bindings();
     if (EngineDebugger::get_singleton() != nullptr && EngineDebugger::get_singleton()->is_active()) {
         V8Debugger::get()->ensure_started(isolate_, context);
     }
@@ -282,6 +676,7 @@ bool V8Engine::initialize() {
 
 void V8Engine::shutdown() {
     if (instance_ == nullptr) return;
+    stop_all_workers();
     shutting_down_ = true;
     V8Engine *engine = instance_;
 
@@ -299,6 +694,7 @@ void V8Engine::shutdown() {
     engine->source_maps_.clear();
     engine->hmr_accept_callbacks_.clear();
     engine->godot_module_.Reset();
+    engine->godot_global_.Reset();
     engine->class_constructors_.clear();
     engine->value_constructors_.clear();
     engine->method_targets_.clear();
@@ -319,6 +715,256 @@ void V8Engine::shutdown() {
     delete engine;
     instance_ = nullptr;
 }
+
+
+void V8Engine::destroy_worker(V8Engine *engine) {
+    if (engine == nullptr) return;
+    engine->dispose_worker();
+    delete engine;
+}
+
+V8Engine *V8Engine::create_worker() {
+    V8Engine *engine = new V8Engine();
+    if (!engine->initialize_worker()) {
+        delete engine;
+        return nullptr;
+    }
+    return engine;
+}
+
+bool V8Engine::initialize_worker() {
+    allocator_ = v8::ArrayBuffer::Allocator::NewDefaultAllocator();
+    v8::Isolate::CreateParams params;
+    params.array_buffer_allocator = allocator_;
+    isolate_ = v8::Isolate::New(params);
+    if (!isolate_) {
+        UtilityFunctions::push_error("Libram: failed to create a worker isolate");
+        delete allocator_;
+        allocator_ = nullptr;
+        return false;
+    }
+
+    isolate_->SetData(0, this);
+    isolate_->SetSharedArrayBufferConstructorEnabledCallback(enable_shared_array_buffer);
+    isolate_->Enter();
+    isolate_->SetHostImportModuleDynamicallyCallback(host_import_module_dynamically_callback);
+    isolate_->SetHostInitializeImportMetaObjectCallback(host_initialize_import_meta_object_callback);
+
+    v8::HandleScope scope(isolate_);
+    v8::Local<v8::ObjectTemplate> global_template = v8::ObjectTemplate::New(isolate_);
+    global_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
+        global_getter, global_setter, nullptr, nullptr, nullptr,
+        v8::Local<v8::Value>(), v8::PropertyHandlerFlags::kNonMasking));
+    v8::Local<v8::Context> context = v8::Context::New(isolate_, nullptr, global_template);
+    context_.Reset(isolate_, context);
+    context->Enter();
+    build_globals();
+
+    // Worker-side globals: self is the global object and postMessage sends to
+    // the main thread. The main thread sets global onmessage to a function.
+    context->Global()->Set(context, v8str(isolate_, "self"), context->Global()).Check();
+    context->Global()->Set(context, v8str(isolate_, "postMessage"),
+                           v8::Function::New(context, worker_self_post_message_callback).ToLocalChecked()).Check();
+    context->Global()->Set(context, v8str(isolate_, "addEventListener"),
+                           v8::Function::New(context, worker_self_add_event_listener_callback).ToLocalChecked()).Check();
+    context->Global()->Set(context, v8str(isolate_, "removeEventListener"),
+                           v8::Function::New(context, worker_self_remove_event_listener_callback).ToLocalChecked()).Check();
+    return true;
+}
+
+void V8Engine::dispose_worker() {
+    for (auto &entry : bindings_) {
+        entry.second->handle.Reset();
+        delete entry.second;
+    }
+    bindings_.clear();
+    module_cache_.clear();
+    module_paths_.clear();
+    module_dependencies_.clear();
+    module_dependents_.clear();
+    module_mtimes_.clear();
+    module_hashes_.clear();
+    source_maps_.clear();
+    hmr_accept_callbacks_.clear();
+    godot_module_.Reset();
+    godot_global_.Reset();
+    class_constructors_.clear();
+    value_constructors_.clear();
+    method_targets_.clear();
+    signal_targets_.clear();
+
+    if (isolate_) {
+        context_.Reset();
+        isolate_->Exit();
+        isolate_->Dispose();
+        isolate_ = nullptr;
+    }
+    delete allocator_;
+    allocator_ = nullptr;
+}
+
+void V8Engine::install_worker_bindings() {
+    v8::HandleScope scope(isolate_);
+    v8::Local<v8::Context> context = this->context();
+    v8::Local<v8::Function> constructor = v8::Function::New(context, worker_constructor_callback).ToLocalChecked();
+    constructor->SetName(v8str(isolate_, "Worker"));
+    v8::Local<v8::Value> prototype_value;
+    if (constructor->Get(context, v8str(isolate_, "prototype")).ToLocal(&prototype_value) && prototype_value->IsObject()) {
+        v8::Local<v8::Object> prototype = prototype_value.As<v8::Object>();
+        prototype->Set(context, v8str(isolate_, "postMessage"), v8::Function::New(context, worker_post_message_callback).ToLocalChecked()).Check();
+        prototype->Set(context, v8str(isolate_, "terminate"), v8::Function::New(context, worker_terminate_callback).ToLocalChecked()).Check();
+        prototype->Set(context, v8str(isolate_, "addEventListener"), v8::Function::New(context, worker_add_event_listener_callback).ToLocalChecked()).Check();
+        prototype->Set(context, v8str(isolate_, "removeEventListener"), v8::Function::New(context, worker_remove_event_listener_callback).ToLocalChecked()).Check();
+    }
+    context->Global()->Set(context, v8str(isolate_, "Worker"), constructor).Check();
+}
+
+void V8Engine::poll_workers() {
+    V8Engine *engine = instance_;
+    if (engine == nullptr) return;
+
+    std::vector<std::pair<std::shared_ptr<WorkerState>, WorkerMessage>> pending;
+    {
+        std::lock_guard<std::mutex> map_lock(g_worker_map_mutex);
+        for (auto &entry : g_worker_states) {
+            std::shared_ptr<WorkerState> state = entry.second;
+            std::lock_guard<std::mutex> lock(state->mutex);
+            while (!state->to_main.empty()) {
+                pending.emplace_back(state, std::move(state->to_main.front()));
+                state->to_main.pop_front();
+            }
+        }
+    }
+
+    for (auto &item : pending) {
+        std::shared_ptr<WorkerState> state = item.first;
+        WorkerMessage &message = item.second;
+        v8::HandleScope scope(engine->isolate());
+        v8::Context::Scope context_scope(engine->context());
+        if (state->owner.IsEmpty()) continue;
+        v8::Local<v8::Object> owner = state->owner.Get(engine->isolate());
+        if (message.is_error) {
+            v8::Local<v8::Object> event = make_worker_error_event(engine->isolate(), message.error_message);
+            v8::Local<v8::Value> onerror;
+            bool has_onerror = owner->Get(engine->context(), v8str(engine->isolate(), "onerror")).ToLocal(&onerror) && onerror->IsFunction();
+            v8::Local<v8::Value> call_args[1] = {event};
+            v8::TryCatch try_catch(engine->isolate());
+            v8::Local<v8::Value> result;
+            if (has_onerror && !onerror.As<v8::Function>()->Call(engine->context(), owner, 1, call_args).ToLocal(&result)) {
+                UtilityFunctions::push_error("Libram: worker onerror failed: ", engine->exception_to_string(try_catch));
+            }
+            for (v8::Global<v8::Function> &listener : state->main_error_listeners) {
+                if (!listener.Get(engine->isolate())->Call(engine->context(), owner, 1, call_args).ToLocal(&result)) {
+                    UtilityFunctions::push_error("Libram: worker error listener failed: ", engine->exception_to_string(try_catch));
+                }
+            }
+            continue;
+        }
+        v8::Local<v8::Value> value;
+        if (!deserialize_worker_value(engine, message, &value)) continue;
+        v8::Local<v8::Value> handler;
+        bool has_handler = owner->Get(engine->context(), v8str(engine->isolate(), "onmessage")).ToLocal(&handler) && handler->IsFunction();
+        if (!has_handler && state->main_listeners.empty()) continue;
+        v8::Local<v8::Object> event = make_worker_event(engine->isolate(), value);
+        v8::Local<v8::Value> call_args[1] = {event};
+        v8::TryCatch try_catch(engine->isolate());
+        v8::Local<v8::Value> result;
+        if (has_handler && !handler.As<v8::Function>()->Call(engine->context(), owner, 1, call_args).ToLocal(&result)) {
+            UtilityFunctions::push_error("Libram: worker onmessage failed: ", engine->exception_to_string(try_catch));
+        }
+        for (v8::Global<v8::Function> &listener : state->main_listeners) {
+            if (!listener.Get(engine->isolate())->Call(engine->context(), owner, 1, call_args).ToLocal(&result)) {
+                UtilityFunctions::push_error("Libram: worker message listener failed: ", engine->exception_to_string(try_catch));
+            }
+        }
+    }
+}
+
+void V8Engine::stop_all_workers() {
+    std::lock_guard<std::mutex> map_lock(g_worker_map_mutex);
+    for (auto &entry : g_worker_states) {
+        std::shared_ptr<WorkerState> state = entry.second;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->stop_requested = true;
+        }
+        v8::Isolate *isolate = state->isolate.load();
+        if (isolate != nullptr) isolate->TerminateExecution();
+        state->cv.notify_all();
+    }
+}
+
+namespace {
+void worker_thread_main(std::shared_ptr<WorkerState> state) {
+    V8Engine *engine = V8Engine::create_worker();
+    if (engine == nullptr) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->finished = true;
+        state->cv.notify_all();
+        return;
+    }
+    state->isolate.store(engine->isolate());
+    engine->isolate()->SetData(1, state.get());
+
+    String error;
+    v8::Global<v8::Object> module_namespace = engine->compile_module(String(state->source.c_str()), String(state->path.c_str()), &error);
+    if (module_namespace.IsEmpty()) {
+        UtilityFunctions::push_error("Libram: worker failed to load ", String(state->path.c_str()), ": ", error);
+        worker_queue_error(state.get(), error);
+    }
+
+    while (true) {
+        std::deque<WorkerMessage> batch;
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->cv.wait(lock, [&state]() { return state->stop_requested || !state->to_worker.empty(); });
+            if (state->stop_requested) break;
+            batch.swap(state->to_worker);
+        }
+        for (auto &message : batch) {
+            v8::HandleScope scope(engine->isolate());
+            v8::Context::Scope context_scope(engine->context());
+            v8::Local<v8::Value> value;
+            if (!deserialize_worker_value(engine, message, &value)) continue;
+            v8::Local<v8::Value> handler;
+            bool has_handler = engine->context()->Global()->Get(engine->context(), v8str(engine->isolate(), "onmessage")).ToLocal(&handler) && handler->IsFunction();
+            if (!has_handler && state->worker_listeners.empty()) continue;
+            v8::Local<v8::Object> event = make_worker_event(engine->isolate(), value);
+            v8::Local<v8::Value> call_args[1] = {event};
+            v8::TryCatch try_catch(engine->isolate());
+            v8::Local<v8::Value> result;
+            bool handler_failed = has_handler && !handler.As<v8::Function>()->Call(engine->context(), engine->context()->Global(), 1, call_args).ToLocal(&result);
+            if (handler_failed) {
+                const String message_text = engine->exception_to_string(try_catch);
+                UtilityFunctions::push_error("Libram: worker handler failed: ", message_text);
+                worker_queue_error(state.get(), message_text);
+            }
+            if (!handler_failed) {
+                for (v8::Global<v8::Function> &listener : state->worker_listeners) {
+                    if (!listener.Get(engine->isolate())->Call(engine->context(), engine->context()->Global(), 1, call_args).ToLocal(&result)) {
+                        const String message_text = engine->exception_to_string(try_catch);
+                        UtilityFunctions::push_error("Libram: worker listener failed: ", message_text);
+                        worker_queue_error(state.get(), message_text);
+                        break;
+                    }
+                }
+            }
+        }
+        engine->frame();
+    }
+
+    module_namespace.Reset();
+    state->worker_listeners.clear();
+    V8Engine::destroy_worker(engine);
+    state->isolate.store(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->finished = true;
+    }
+    state->cv.notify_all();
+}
+
+} // namespace
 
 void V8Engine::build_globals() {
     install_godot_object();
@@ -442,7 +1088,8 @@ v8::Local<v8::Object> V8Engine::wrap_object(Object *object) {
 
 void V8Engine::weak_binding_callback(const v8::WeakCallbackInfo<ObjectBinding> &info) {
     ObjectBinding *binding = info.GetParameter();
-    if (instance_ != nullptr) instance_->forget_binding(binding);
+    V8Engine *engine = engine_from_isolate(info.GetIsolate());
+    if (engine != nullptr) engine->forget_binding(binding);
 }
 
 void V8Engine::forget_binding(ObjectBinding *binding) {
@@ -530,7 +1177,7 @@ v8::Local<v8::Function> V8Engine::make_method_function(uint64_t object_id, const
 }
 
 v8::Intercepted V8Engine::object_getter(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr || !property->IsString()) return v8::Intercepted::kNo;
+    if (current_engine() == nullptr || !property->IsString()) return v8::Intercepted::kNo;
     v8::Isolate *isolate = info.GetIsolate();
     v8::Local<v8::Object> holder = info.Holder();
     if (holder->InternalFieldCount() < 1) return v8::Intercepted::kNo;
@@ -560,7 +1207,7 @@ v8::Intercepted V8Engine::object_getter(v8::Local<v8::Name> property, const v8::
     }
 
     bool found = false;
-    v8::Local<v8::Value> value = instance_->get_object_property(object, StringName(name.c_str()), &found);
+    v8::Local<v8::Value> value = current_engine()->get_object_property(object, StringName(name.c_str()), &found);
     if (found) {
         info.GetReturnValue().Set(value);
         return v8::Intercepted::kYes;
@@ -569,7 +1216,7 @@ v8::Intercepted V8Engine::object_getter(v8::Local<v8::Name> property, const v8::
 }
 
 v8::Intercepted V8Engine::object_setter(v8::Local<v8::Name> property, v8::Local<v8::Value> value, const v8::PropertyCallbackInfo<void> &info) {
-    if (instance_ == nullptr || !property->IsString()) return v8::Intercepted::kNo;
+    if (current_engine() == nullptr || !property->IsString()) return v8::Intercepted::kNo;
     v8::Isolate *isolate = info.GetIsolate();
     v8::Local<v8::Object> holder = info.Holder();
     if (holder->InternalFieldCount() < 1) return v8::Intercepted::kNo;
@@ -579,12 +1226,12 @@ v8::Intercepted V8Engine::object_setter(v8::Local<v8::Name> property, v8::Local<
     if (object == nullptr) return v8::Intercepted::kNo;
 
     std::string name = std_string(isolate, property);
-    if (instance_->set_object_property(object, StringName(name.c_str()), value)) return v8::Intercepted::kYes;
+    if (current_engine()->set_object_property(object, StringName(name.c_str()), value)) return v8::Intercepted::kYes;
     return v8::Intercepted::kNo;
 }
 
 v8::Intercepted V8Engine::object_query(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Integer> &info) {
-    if (instance_ == nullptr || !property->IsString()) return v8::Intercepted::kNo;
+    if (current_engine() == nullptr || !property->IsString()) return v8::Intercepted::kNo;
     v8::Isolate *isolate = info.GetIsolate();
     v8::Local<v8::Object> holder = info.Holder();
     if (holder->InternalFieldCount() < 1) return v8::Intercepted::kNo;
@@ -593,8 +1240,8 @@ v8::Intercepted V8Engine::object_query(v8::Local<v8::Name> property, const v8::P
     Object *object = ObjectDB::get_instance(ObjectID(binding->object_id));
     if (object == nullptr) return v8::Intercepted::kNo;
     std::string name = std_string(isolate, property);
-    if (instance_->object_has_method(object, StringName(name.c_str())) ||
-        instance_->object_has_property(object, StringName(name.c_str()))) {
+    if (current_engine()->object_has_method(object, StringName(name.c_str())) ||
+        current_engine()->object_has_property(object, StringName(name.c_str()))) {
         info.GetReturnValue().Set(v8::Integer::New(isolate, 0));
         return v8::Intercepted::kYes;
     }
@@ -608,7 +1255,7 @@ void V8Engine::object_enumerator(const v8::PropertyCallbackInfo<v8::Array> &info
 }
 
 void V8Engine::method_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr) return;
+    if (current_engine() == nullptr) return;
     v8::Isolate *isolate = info.GetIsolate();
     auto *target = static_cast<MethodTarget *>(info.Data().As<v8::External>()->Value());
     Object *object = ObjectDB::get_instance(ObjectID(target->object_id));
@@ -616,19 +1263,19 @@ void V8Engine::method_callback(const v8::FunctionCallbackInfo<v8::Value> &info) 
 
     Array arguments;
     for (int index = 0; index < info.Length(); ++index) {
-        arguments.push_back(instance_->to_variant(info[index]));
+        arguments.push_back(current_engine()->to_variant(info[index]));
     }
     Variant result = object->callv(target->method, arguments);
-    info.GetReturnValue().Set(instance_->to_js(result));
+    info.GetReturnValue().Set(current_engine()->to_js(result));
 }
 
 void V8Engine::class_constructor_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr) return;
+    if (current_engine() == nullptr) return;
     v8::Isolate *isolate = info.GetIsolate();
     auto *class_name = static_cast<const char *>(info.Data().As<v8::External>()->Value());
     StringName class_string(class_name);
-    if (instance_->construct_owner_ != nullptr && instance_->construct_owner_->is_class(class_string)) {
-        info.GetReturnValue().Set(instance_->wrap_object(instance_->construct_owner_));
+    if (current_engine()->construct_owner_ != nullptr && current_engine()->construct_owner_->is_class(class_string)) {
+        info.GetReturnValue().Set(current_engine()->wrap_object(current_engine()->construct_owner_));
         return;
     }
     if (!ClassDB::class_exists(class_string) || !ClassDB::can_instantiate(class_string)) {
@@ -638,11 +1285,11 @@ void V8Engine::class_constructor_callback(const v8::FunctionCallbackInfo<v8::Val
     Variant instance = ClassDB::instantiate(class_string);
     Object *object = instance;
     if (object == nullptr) return;
-    info.GetReturnValue().Set(instance_->wrap_object(object));
+    info.GetReturnValue().Set(current_engine()->wrap_object(object));
 }
 
 v8::Intercepted V8Engine::global_getter(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr || !property->IsString()) return v8::Intercepted::kNo;
+    if (current_engine() == nullptr || !property->IsString()) return v8::Intercepted::kNo;
     v8::Isolate *isolate = info.GetIsolate();
     v8::Local<v8::Context> context = isolate->GetCurrentContext();
     v8::Local<v8::Value> own;
@@ -653,14 +1300,14 @@ v8::Intercepted V8Engine::global_getter(v8::Local<v8::Name> property, const v8::
     std::string name = std_string(isolate, property);
 
     if (ClassDB::class_exists(StringName(name.c_str()))) {
-        info.GetReturnValue().Set(instance_->make_class_constructor(name));
+        info.GetReturnValue().Set(current_engine()->make_class_constructor(name));
         return v8::Intercepted::kYes;
     }
     Engine *engine = Engine::get_singleton();
     if (engine != nullptr && engine->get_singleton_list().has(String(name.c_str()))) {
         Object *singleton = engine->get_singleton(StringName(name.c_str()));
         if (singleton != nullptr) {
-            info.GetReturnValue().Set(instance_->wrap_object(singleton));
+            info.GetReturnValue().Set(current_engine()->wrap_object(singleton));
             return v8::Intercepted::kYes;
         }
     }
@@ -701,15 +1348,15 @@ v8::Local<v8::Function> V8Engine::make_class_constructor(const std::string &clas
 }
 
 void V8Engine::godot_signal_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr) return;
+    if (current_engine() == nullptr) return;
     v8::Isolate *isolate = info.GetIsolate();
     v8::Local<v8::Context> context = isolate->GetCurrentContext();
 
     auto target = std::make_unique<SignalTarget>();
-    if (instance_->construct_owner_ != nullptr) target->owner_id = static_cast<uint64_t>(instance_->construct_owner_->get_instance_id());
+    if (current_engine()->construct_owner_ != nullptr) target->owner_id = static_cast<uint64_t>(current_engine()->construct_owner_->get_instance_id());
     if (info.Length() > 0 && info[0]->IsString()) target->name = std_string(isolate, info[0]);
-    instance_->signal_targets_.push_back(std::move(target));
-    const int id = static_cast<int>(instance_->signal_targets_.size() - 1);
+    current_engine()->signal_targets_.push_back(std::move(target));
+    const int id = static_cast<int>(current_engine()->signal_targets_.size() - 1);
 
     v8::Local<v8::Object> signal = v8::Object::New(isolate);
     signal->CreateDataProperty(context, v8str(isolate, "__libram_signal_id"), v8::Integer::New(isolate, id)).Check();
@@ -732,10 +1379,10 @@ int signal_id_from_info(const v8::FunctionCallbackInfo<v8::Value> &info) {
 } // namespace
 
 void V8Engine::signal_emit_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr) return;
+    if (current_engine() == nullptr) return;
     const int id = signal_id_from_info(info);
-    if (id < 0 || id >= static_cast<int>(instance_->signal_targets_.size())) return;
-    SignalTarget *target = instance_->signal_targets_[id].get();
+    if (id < 0 || id >= static_cast<int>(current_engine()->signal_targets_.size())) return;
+    SignalTarget *target = current_engine()->signal_targets_[id].get();
     v8::Isolate *isolate = info.GetIsolate();
     v8::Local<v8::Context> context = isolate->GetCurrentContext();
     std::vector<v8::Local<v8::Value>> args;
@@ -753,29 +1400,29 @@ void V8Engine::signal_emit_callback(const v8::FunctionCallbackInfo<v8::Value> &i
     if (owner != nullptr && !target->name.empty()) {
         Array signal_args;
         signal_args.push_back(StringName(target->name.c_str()));
-        for (v8::Local<v8::Value> &arg : args) signal_args.push_back(instance_->to_variant(arg));
+        for (v8::Local<v8::Value> &arg : args) signal_args.push_back(current_engine()->to_variant(arg));
         owner->callv("emit_signal", signal_args);
     }
 }
 
 void V8Engine::signal_connect_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr) return;
+    if (current_engine() == nullptr) return;
     const int id = signal_id_from_info(info);
-    if (id < 0 || id >= static_cast<int>(instance_->signal_targets_.size())) return;
+    if (id < 0 || id >= static_cast<int>(current_engine()->signal_targets_.size())) return;
     if (info.Length() < 1 || !info[0]->IsFunction()) {
         info.GetIsolate()->ThrowException(v8::Exception::TypeError(v8str(info.GetIsolate(), "Signal.connect expects a function")));
         return;
     }
-    instance_->signal_targets_[id]->listeners.emplace_back(info.GetIsolate(), info[0].As<v8::Function>());
+    current_engine()->signal_targets_[id]->listeners.emplace_back(info.GetIsolate(), info[0].As<v8::Function>());
     info.GetReturnValue().Set(0);
 }
 
 void V8Engine::signal_disconnect_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr) return;
+    if (current_engine() == nullptr) return;
     const int id = signal_id_from_info(info);
-    if (id < 0 || id >= static_cast<int>(instance_->signal_targets_.size())) return;
+    if (id < 0 || id >= static_cast<int>(current_engine()->signal_targets_.size())) return;
     if (info.Length() < 1) return;
-    std::vector<v8::Global<v8::Function>> &listeners = instance_->signal_targets_[id]->listeners;
+    std::vector<v8::Global<v8::Function>> &listeners = current_engine()->signal_targets_[id]->listeners;
     for (size_t index = 0; index < listeners.size(); ++index) {
         if (listeners[index].Get(info.GetIsolate())->StrictEquals(info[0])) {
             listeners.erase(listeners.begin() + index);
@@ -785,12 +1432,12 @@ void V8Engine::signal_disconnect_callback(const v8::FunctionCallbackInfo<v8::Val
 }
 
 void V8Engine::signal_is_connected_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr) return;
+    if (current_engine() == nullptr) return;
     const int id = signal_id_from_info(info);
-    if (id < 0 || id >= static_cast<int>(instance_->signal_targets_.size())) return;
+    if (id < 0 || id >= static_cast<int>(current_engine()->signal_targets_.size())) return;
     bool connected = false;
     if (info.Length() >= 1) {
-        for (v8::Global<v8::Function> &listener : instance_->signal_targets_[id]->listeners) {
+        for (v8::Global<v8::Function> &listener : current_engine()->signal_targets_[id]->listeners) {
             if (listener.Get(info.GetIsolate())->StrictEquals(info[0])) { connected = true; break; }
         }
     }
@@ -819,7 +1466,7 @@ std::vector<StringName> V8Engine::bind_instance_signals(v8::Local<v8::Object> ob
 }
 
 void V8Engine::godot_create_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr || info.Length() < 1 || !info[0]->IsString()) return;
+    if (current_engine() == nullptr || info.Length() < 1 || !info[0]->IsString()) return;
     StringName class_name(std_string(info.GetIsolate(), info[0]).c_str());
     if (!ClassDB::class_exists(class_name) || !ClassDB::can_instantiate(class_name)) {
         info.GetIsolate()->ThrowException(v8::Exception::TypeError(v8str(info.GetIsolate(), String("Unknown or abstract class: ") + String(class_name))));
@@ -827,21 +1474,21 @@ void V8Engine::godot_create_callback(const v8::FunctionCallbackInfo<v8::Value> &
     }
     Variant instance = ClassDB::instantiate(class_name);
     Object *object = instance;
-    if (object != nullptr) info.GetReturnValue().Set(instance_->wrap_object(object));
+    if (object != nullptr) info.GetReturnValue().Set(current_engine()->wrap_object(object));
 }
 
 void V8Engine::godot_singleton_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr || info.Length() < 1 || !info[0]->IsString()) return;
+    if (current_engine() == nullptr || info.Length() < 1 || !info[0]->IsString()) return;
     StringName name(std_string(info.GetIsolate(), info[0]).c_str());
     Object *singleton = Engine::get_singleton()->get_singleton(name);
-    if (singleton != nullptr) info.GetReturnValue().Set(instance_->wrap_object(singleton));
+    if (singleton != nullptr) info.GetReturnValue().Set(current_engine()->wrap_object(singleton));
 }
 
 void V8Engine::godot_load_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
-    if (instance_ == nullptr || info.Length() < 1 || !info[0]->IsString()) return;
+    if (current_engine() == nullptr || info.Length() < 1 || !info[0]->IsString()) return;
     String path = godot_string(info.GetIsolate(), info[0]);
     Ref<Resource> resource = ResourceLoader::get_singleton()->load(path);
-    if (resource.is_valid()) info.GetReturnValue().Set(instance_->to_js(Variant(resource)));
+    if (resource.is_valid()) info.GetReturnValue().Set(current_engine()->to_js(Variant(resource)));
 }
 
 void V8Engine::godot_print_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -876,8 +1523,8 @@ void V8Engine::godot_push_warning_callback(const v8::FunctionCallbackInfo<v8::Va
 
 void V8Engine::console_log_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
     String line = callback_args_to_string(info.GetIsolate(), info);
-    if (instance_ != nullptr && instance_->debug_stack_traces_enabled()) {
-        const String trace = instance_->current_stack_trace();
+    if (current_engine() != nullptr && current_engine()->debug_stack_traces_enabled()) {
+        const String trace = current_engine()->current_stack_trace();
         if (!trace.is_empty()) line += String("\n") + trace;
     }
     UtilityFunctions::print(line);
@@ -885,8 +1532,8 @@ void V8Engine::console_log_callback(const v8::FunctionCallbackInfo<v8::Value> &i
 
 void V8Engine::console_warn_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
     String line = callback_args_to_string(info.GetIsolate(), info);
-    if (instance_ != nullptr && instance_->debug_stack_traces_enabled()) {
-        const String trace = instance_->current_stack_trace();
+    if (current_engine() != nullptr && current_engine()->debug_stack_traces_enabled()) {
+        const String trace = current_engine()->current_stack_trace();
         if (!trace.is_empty()) line += String("\n") + trace;
     }
     UtilityFunctions::push_warning(line);
@@ -894,8 +1541,8 @@ void V8Engine::console_warn_callback(const v8::FunctionCallbackInfo<v8::Value> &
 
 void V8Engine::console_error_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
     String line = callback_args_to_string(info.GetIsolate(), info);
-    if (instance_ != nullptr && instance_->debug_stack_traces_enabled()) {
-        const String trace = instance_->current_stack_trace();
+    if (current_engine() != nullptr && current_engine()->debug_stack_traces_enabled()) {
+        const String trace = current_engine()->current_stack_trace();
         if (!trace.is_empty()) line += String("\n") + trace;
     }
     UtilityFunctions::push_error(line);
@@ -1191,7 +1838,7 @@ v8::Local<v8::Module> V8Engine::get_godot_module(v8::Local<v8::Context> context)
 }
 
 v8::MaybeLocal<v8::Value> V8Engine::synthetic_godot_evaluation(v8::Local<v8::Context> context, v8::Local<v8::Module> module) {
-    V8Engine *engine = instance_;
+    V8Engine *engine = current_engine();
     if (engine == nullptr) return v8::MaybeLocal<v8::Value>();
     v8::Isolate *isolate = context->GetIsolate();
     PackedStringArray singletons = Engine::get_singleton()->get_singleton_list();
@@ -1216,7 +1863,7 @@ v8::MaybeLocal<v8::Value> V8Engine::synthetic_godot_evaluation(v8::Local<v8::Con
 v8::MaybeLocal<v8::Module> V8Engine::resolve_module_callback(v8::Local<v8::Context> context, v8::Local<v8::String> specifier,
                                                                   v8::Local<v8::FixedArray> import_attributes, v8::Local<v8::Module> referrer) {
     v8::Isolate *isolate = context->GetIsolate();
-    V8Engine *engine = instance_;
+    V8Engine *engine = current_engine();
     if (engine == nullptr) {
         isolate->ThrowException(v8::Exception::Error(v8str(isolate, "Libram: the JavaScript runtime is not available")));
         return v8::MaybeLocal<v8::Module>();
@@ -1253,7 +1900,7 @@ v8::MaybeLocal<v8::Module> V8Engine::resolve_module_callback(v8::Local<v8::Conte
 }
 
 void V8Engine::host_initialize_import_meta_object_callback(v8::Local<v8::Context> context, v8::Local<v8::Module> module, v8::Local<v8::Object> meta) {
-    V8Engine *engine = instance_;
+    V8Engine *engine = current_engine();
     if (engine == nullptr) return;
     v8::Isolate *isolate = context->GetIsolate();
     String path;
@@ -1278,7 +1925,7 @@ void V8Engine::host_initialize_import_meta_object_callback(v8::Local<v8::Context
 
 void V8Engine::hmr_accept_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
     if (info.Length() < 1 || !info[0]->IsFunction()) return;
-    V8Engine *engine = instance_;
+    V8Engine *engine = current_engine();
     if (engine == nullptr) return;
     const String path = godot_string(info.GetIsolate(), info.Data());
     engine->hmr_accept_callbacks_[path.utf8().get_data()] = v8::Global<v8::Function>(info.GetIsolate(), info[0].As<v8::Function>());
@@ -1319,7 +1966,7 @@ v8::MaybeLocal<v8::Promise> V8Engine::host_import_module_dynamically_callback(
     v8::Local<v8::Context> context, v8::Local<v8::Data> host_defined_options,
     v8::Local<v8::Value> resource_name, v8::Local<v8::String> specifier,
     v8::Local<v8::FixedArray> import_attributes) {
-    V8Engine *engine = instance_;
+    V8Engine *engine = current_engine();
     v8::Isolate *isolate = context->GetIsolate();
     v8::Local<v8::Promise::Resolver> resolver;
     if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) return v8::MaybeLocal<v8::Promise>();
@@ -1734,6 +2381,7 @@ bool V8Engine::unmount_svelte(v8::Global<v8::Value> *mounted) {
 
 void V8Engine::frame() {
     if (isolate_ == nullptr) return;
+    if (this == instance_) poll_workers();
     if (!error_stack_info_.empty()) error_stack_info_.clear();
     v8::HandleScope scope(isolate_);
     isolate_->PerformMicrotaskCheckpoint();
