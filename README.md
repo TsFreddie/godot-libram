@@ -328,10 +328,12 @@ there are no runtime files to ship for these.
   exported `svelte_file` field; it compiles the component and mounts it with the
   custom renderer.
 - `godot/demo/demo.tscn` is the main scene demo.
-- `libram_ui/svelte-elements.d.ts` augments `svelte/elements` with
+- `libram_ui/svelte-elements.d.ts` defines the `godotHTML` Svelte typings
+  namespace (selected by the tsconfig `svelteOptions.namespace` setting) with
   every Godot Control subclass as a lowercase Svelte element (`<control>`,
   `<vboxcontainer>`, `<label>`, ...), so element attributes type-check as the
-  corresponding Godot class properties.
+  corresponding Godot class properties. It replaces Svelte's built-in HTML
+  element typings instead of augmenting them.
 
 ## License
 
