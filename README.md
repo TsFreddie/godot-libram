@@ -229,17 +229,17 @@ Scope/local variable inspection is not implemented yet.
   engines) in a GDExtension for ad-hoc JavaScript, though it does not register a
   `.js` script language.
 - **V8 itself is just a C++ library.** The practical problem is producing a
-  prebuilt, ABI-compatible static build. This project uses Node 24's
-  `libnode.a` bundle (V8 13.x + ICU) exactly as `godot-typescript` does; it
-  links only the `v8::` API, not Node's runtime. A custom V8 build can be
-  substituted with `-DV8_INCLUDE_DIR` / `-DV8_LIBRARY`.
+  prebuilt, ABI-compatible static build. This project uses the
+  [puerts/backend-v8](https://github.com/puerts/backend-v8) prebuilt `libwee8.a`
+  archive (V8 13.6.233.17) for Linux, macOS, Windows, Android and iOS. A
+  custom V8 build can be substituted with `-DV8_INCLUDE_DIR` / `-DV8_LIBRARY`.
 
 ### Honest limits of the MVP
 
 | Topic | Status |
 | --- | --- |
-| Platform | Linux x86_64 only in this checkout; other targets need the matching `libnode.a` (Node publishes macOS/Windows/Android builds too). |
-| Binary size | V8 is huge: this Linux build's stripped `.so` is about 51 MB including the Oxc TypeScript bridge. The full libnode archive is 234 MB before linking. |
+| Platform | Desktop (Linux x86_64/arm64, macOS x86_64/arm64, Windows x86_64/x86_32) and mobile (Android arm64/x86_64/arm32, iOS arm64/simulator) builds are produced by `.github/workflows/build.yml` and attached to GitHub Releases. |
+| Binary size | V8 is huge: this Linux build's stripped `.so` is about 46 MB including the Oxc TypeScript bridge. The full backend-v8 archive is 398 MB before linking. |
 | Startup | V8 platform/isolate initialization adds roughly 100–200 ms on first JavaScript use. |
 | Editor UX | `.js` and `.ts` files can be created, opened and attached; they open in Godot's standard text editor, but there is no JavaScript/TypeScript-specific syntax highlighting or completion yet. Breakpoints use the V8 Inspector session. |
 | Modules | `export default` works; static `import` supports relative paths (`./lib.js`, `./lib.ts`), `res://` paths, and the built-in `godot` module. Bare npm package specifiers are not resolved. |
@@ -259,27 +259,41 @@ Requirements: CMake 3.24+, Ninja, a C++20 compiler, Python 3, Rust 1.95+
 with Cargo (for the Oxc TypeScript bridge), Bun (for the LibramUI bundles), and
 a Godot 4.8 editor for testing.
 
+Prebuilt release archives built by [`.github/workflows/build.yml`](.github/workflows/build.yml)
+are published on the GitHub Releases page. Download the archive for your
+platform, extract its `addons/` folder into the Godot project root, and enable
+`res://addons/libram/libram.gdextension` in the project settings.
+
+To build locally:
+
 ```bash
-# 1. Fetch the V8/ICU static archive (344 MB zip, ~234 MB .a for linux/x64)
-mkdir -p .cache/libnode
-curl -L -o .cache/libnode/libnode.zip \
-  https://public-assets.dev.learnwithloomi.com/native-libraries/libnode/f8c3cc7fe5174f598a56e41665ff0fbae7e5fcd04fd63318ee3afaf7fda4fa7d/libnode.zip
-unzip -q .cache/libnode/libnode.zip 'libnode/include/*' 'libnode/linux/x64/*' -d .cache/libnode
+# 1. Fetch the puerts/backend-v8 archive (V8 13.6.233.17, 398 MB tar.gz)
+mkdir -p .cache/backend-v8
+curl -L -o .cache/backend-v8.tar.gz \
+  https://github.com/puerts/backend-v8/releases/download/V8_13.6.233.17__260903/v8_bin_13.6.233.17.tar.gz
+tar -xzf .cache/backend-v8.tar.gz -C .cache/backend-v8
 
 # 2. Build LibramUI bundles and generate src/svelte_embedded.gen.h
 (cd libram_ui && bun install && bun run build)
 
 # 3. Build (godot-cpp is fetched and pinned automatically)
+#    Linux x86_64: Lib/Linux/libwee8.a; use the matching Lib/<platform> path.
 cmake -S . -B ./build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DV8_INCLUDE_DIR=$PWD/.cache/libnode/libnode/include \
-  -DV8_LIBRARY=$PWD/.cache/libnode/libnode/linux/x64/libnode.a
+  -DV8_INCLUDE_DIR=$PWD/.cache/backend-v8/v8_13.6.233.17/Inc \
+  -DV8_LIBRARY=$PWD/.cache/backend-v8/v8_13.6.233.17/Lib/Linux/libwee8.a
 cmake --build ./build -j
 
 # 4. Install into the game project
 cmake --install ./build --prefix addon
 # This writes bin/liblibram.linux.x64.so and libram.gdextension.
 ```
+
+On Windows use the `Lib/Win64MD/wee8.lib` archive: its /MD runtime matches
+CMake's default MSVC runtime (`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL`).
+backend-v8 is built with pointer compression and the sandbox disabled — do not
+define `V8_COMPRESS_POINTERS` or `V8_ENABLE_SANDBOX`.
+
 
 Then enable the addon by adding this line to `godot/.godot/extension_list.cfg` (the
 editor normally writes it when the extension is discovered, but a headless
@@ -373,6 +387,6 @@ there are no runtime files to ship for these.
 
 ## License
 
-The extension source is MIT. V8 and ICU are covered by Node's `LICENSE`
-(included in the libnode archive). Oxc is MIT-licensed; its notice is in
+The extension source is MIT. V8 is covered by its BSD-style license
+(`LICENSES/v8-LICENSE`). Oxc is MIT-licensed; its notice is in
 `LICENSES/oxc-LICENSE`. Ship those licenses with any binary.

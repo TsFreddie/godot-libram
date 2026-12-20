@@ -101,11 +101,6 @@ private:
     v8::Global<v8::Function> function_;
 };
 
-// The ICU data symbol bundled in libnode's static archive. Keeping it embedded
-// avoids shipping a separate icudtl.dat next to the extension.
-extern "C" const char icusmdt78_dat[];
-extern "C" void udata_setCommonData_78(const void *data, int *error);
-
 namespace {
 
 std::thread::id g_engine_thread;
@@ -618,14 +613,6 @@ V8Engine *V8Engine::get() {
 bool V8Engine::initialize() {
     g_engine_thread = std::this_thread::get_id();
 
-    // Make ICU's data available before V8 starts using ICU. If the symbol is
-    // absent a V8 built with external ICU data still works for core JS; Intl
-    // simply reports itself unavailable.
-    int icu_error = 0;
-    udata_setCommonData_78(icusmdt78_dat, &icu_error);
-    if (icu_error > 0) {
-        UtilityFunctions::push_warning("Libram: ICU rejected its embedded data (error ", icu_error, "); Intl may be unavailable");
-    }
     v8::V8::InitializeICU();
     // V8 treats a C++ stack deeper than --stack-size as a non-central (fiber)
     // stack and aborts on object allocation. Godot's scene-processing call
