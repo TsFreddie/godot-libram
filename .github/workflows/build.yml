@@ -118,11 +118,15 @@ jobs:
       - name: Download backend-v8
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/backend-v8"
-          curl -L --fail --retry 3 -o "$RUNNER_TEMP/backend-v8.tar.gz" "$BACKEND_V8_URL"
-          echo "$BACKEND_V8_SHA256  $RUNNER_TEMP/backend-v8.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/backend-v8.tar.gz" -C "$RUNNER_TEMP/backend-v8"
-          echo "V8_ROOT=$RUNNER_TEMP/backend-v8/v8_$BACKEND_V8_VERSION" >> "$GITHUB_ENV"
+          RUNNER_TEMP_POSIX="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then
+            RUNNER_TEMP_POSIX="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+          mkdir -p "$RUNNER_TEMP_POSIX/backend-v8"
+          curl -L --fail --retry 3 -o "$RUNNER_TEMP_POSIX/backend-v8.tar.gz" "$BACKEND_V8_URL"
+          echo "$BACKEND_V8_SHA256  $RUNNER_TEMP_POSIX/backend-v8.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP_POSIX/backend-v8.tar.gz" -C "$RUNNER_TEMP_POSIX/backend-v8"
+          echo "V8_ROOT=$RUNNER_TEMP_POSIX/backend-v8/v8_$BACKEND_V8_VERSION" >> "$GITHUB_ENV"
 
       - name: Configure
         shell: bash
@@ -145,16 +149,18 @@ jobs:
             )
           fi
           if [ "${{ matrix.ios }}" = "true" ]; then
+            if [ "${{ matrix.ios_simulator }}" = "true" ]; then
+              ios_sdk="iphonesimulator"
+            else
+              ios_sdk="iphoneos"
+            fi
+            ios_sysroot="$(xcrun --sdk "$ios_sdk" --show-sdk-path)"
             args+=(
               -DCMAKE_SYSTEM_NAME=iOS
               -DCMAKE_OSX_ARCHITECTURES=arm64
               -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+              -DCMAKE_OSX_SYSROOT="$ios_sysroot"
             )
-            if [ "${{ matrix.ios_simulator }}" = "true" ]; then
-              args+=(-DCMAKE_OSX_SYSROOT=iphonesimulator)
-            else
-              args+=(-DCMAKE_OSX_SYSROOT=iphoneos)
-            fi
           fi
           cmake "${args[@]}"
 

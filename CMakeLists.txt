@@ -88,8 +88,10 @@ target_include_directories(libram PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${V
 add_dependencies(libram libram_tsbridge_build)
 target_link_libraries(libram PRIVATE godot::cpp "${V8_LIBRARY}" libram_tsbridge)
 # V8 itself needs threads; the static archive expects the usual platform libraries.
-target_link_libraries(libram PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-if(UNIX AND NOT APPLE)
+if(NOT ANDROID)
+    target_link_libraries(libram PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(libram PRIVATE pthread dl m)
 endif()
 # V8 is built without RTTI; compile the V8 wrapper TU without RTTI to match
