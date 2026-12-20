@@ -102,9 +102,16 @@ target_link_libraries(libram PRIVATE godot::cpp "${V8_LIBRARY}" libram_tsbridge)
 # V8 itself needs threads; the static archive expects the usual platform libraries.
 if(NOT ANDROID)
     target_link_libraries(libram PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+else()
+    target_link_libraries(libram PRIVATE log)
 endif()
 if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(libram PRIVATE pthread dl m)
+endif()
+
+if(WIN32)
+    # V8's Windows build and Rust's standard library need these system libraries.
+    target_link_libraries(libram PRIVATE winmm dbghelp ntdll synchronize userenv ws2_32 advapi32 bcrypt ole32)
 endif()
 # V8 is built without RTTI; compile the V8 wrapper TU without RTTI to match
 # its ABI (and silence the compiler mismatch).

@@ -77,12 +77,6 @@ jobs:
             output: liblibram.ios.arm64
             ios: true
             ios_simulator: false
-          - target: aarch64-apple-ios-sim
-            runner: macos-15
-            lib: Lib/iOS/arm64/libwee8.a
-            output: liblibram.ios.arm64.simulator
-            ios: true
-            ios_simulator: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -157,12 +151,7 @@ jobs:
             )
           fi
           if [ "${{ matrix.ios }}" = "true" ]; then
-            if [ "${{ matrix.ios_simulator }}" = "true" ]; then
-              ios_sdk="iphonesimulator"
-            else
-              ios_sdk="iphoneos"
-            fi
-            ios_sysroot="$(xcrun --sdk "$ios_sdk" --show-sdk-path)"
+            ios_sysroot="$(xcrun --sdk iphoneos --show-sdk-path)"
             args+=(
               -DCMAKE_SYSTEM_NAME=iOS
               -DCMAKE_OSX_ARCHITECTURES=arm64

@@ -238,7 +238,7 @@ Scope/local variable inspection is not implemented yet.
 
 | Topic | Status |
 | --- | --- |
-| Platform | Desktop (Linux x86_64/arm64, macOS x86_64/arm64, Windows x86_64/x86_32) and mobile (Android arm64/x86_64/arm32, iOS arm64/simulator) builds are produced by `.github/workflows/build.yml` and attached to GitHub Releases. |
+| Platform | Desktop (Linux x86_64/arm64, macOS x86_64/arm64, Windows x86_64/x86_32) and mobile (Android arm64/x86_64/arm32, iOS arm64) builds are produced by `.github/workflows/build.yml` and attached to GitHub Releases. |
 | Binary size | V8 is huge: this Linux build's stripped `.so` is about 46 MB including the Oxc TypeScript bridge. The full backend-v8 archive is 398 MB before linking. |
 | Startup | V8 platform/isolate initialization adds roughly 100–200 ms on first JavaScript use. |
 | Editor UX | `.js` and `.ts` files can be created, opened and attached; they open in Godot's standard text editor, but there is no JavaScript/TypeScript-specific syntax highlighting or completion yet. Breakpoints use the V8 Inspector session. |
