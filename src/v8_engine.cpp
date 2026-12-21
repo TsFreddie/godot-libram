@@ -3,6 +3,7 @@
 #include "svelte_embedded.gen.h"
 #include "ts_bridge.h"
 #include "v8_debugger.h"
+#include "icu_bridge.h"
 
 #include <godot_cpp/classes/class_db_singleton.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -956,6 +957,9 @@ void worker_thread_main(std::shared_ptr<WorkerState> state) {
 void V8Engine::build_globals() {
     install_godot_object();
     install_console();
+#ifdef LIBRAM_WITH_ICU
+    install_icu_bindings(isolate_, context());
+#endif
     context()->Global()->Set(context(), v8str(isolate_, "queueMicrotask"),
                               v8::Function::New(context(), queue_microtask_callback).ToLocalChecked()).Check();
 }
@@ -1776,7 +1780,9 @@ godot::Variant V8Engine::eval(const String &code, const String &source_name) {
     v8::HandleScope scope(isolate_);
     v8::Context::Scope context_scope(context());
     v8::TryCatch try_catch(isolate_);
-    v8::Local<v8::String> source = v8str(isolate_, code);
+    std::string code_utf8 = code.utf8().get_data();
+    std::string rewritten = rewrite_unicode_property_escapes(code_utf8);
+    v8::Local<v8::String> source = v8str(isolate_, rewritten);
     v8::ScriptOrigin origin(v8str(isolate_, source_name));
     v8::ScriptCompiler::Source script_source(source, origin);
     v8::Local<v8::Script> script;
@@ -2076,7 +2082,9 @@ v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code,
     }
 
     v8::TryCatch try_catch(isolate);
-    v8::Local<v8::String> source = v8str(isolate, effective_code);
+    std::string effective_utf8 = effective_code.utf8().get_data();
+    std::string rewritten = rewrite_unicode_property_escapes(effective_utf8);
+    v8::Local<v8::String> source = v8str(isolate, rewritten);
     v8::ScriptOrigin origin(v8str(isolate, path), 0, 0, false, -1, v8::Local<v8::Value>(), false, false, true);
     v8::ScriptCompiler::Source script_source(source, origin);
     v8::Local<v8::Module> module;

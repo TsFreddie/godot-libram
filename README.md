@@ -253,6 +253,16 @@ These are engineering tradeoffs, not blockers: the core question — *can a
 GDExtension embed V8 and register a JavaScript script language?* — is answered
 **yes**.
 
+## ICU / Intl bridge
+
+The backend-v8 prebuilt is compiled with `v8_enable_i18n_support=false`: V8's own `Intl` is absent and Unicode property escapes such as `\p{Lu}` fail with `Invalid property name`. When CMake finds system ICU and `LIBRAM_WITH_ICU` is ON (the default), `src/icu_bridge.cpp` links `ICU::uc`/`ICU::i18n` into libram and installs an ICU-backed `Intl` into every V8 context (main and workers).
+
+It also rewrites Unicode property escapes (`\p{...}` / `\P{...}`) in compiled source to explicit ICU-derived range classes, because the ICU-less V8 parser rejects them at parse time.
+
+Implemented so far: `Intl.NumberFormat` (locale grouping, currency, percent, min/max fraction digits), `Intl.DateTimeFormat` (dateStyle/timeStyle and numeric field options), `Intl.Collator`, `Intl.PluralRules`, `Intl.RelativeTimeFormat`, `Intl.ListFormat`, `Intl.Segmenter`, basic `Intl.Locale`, plus `String.prototype.localeCompare`, `Number.prototype.toLocaleString` and `Date.prototype.toLocaleString`. This is a practical subset, not full ECMA-402 parity.
+
+Install ICU development files first: `libicu-dev` (Debian/Ubuntu), `libicu-devel` (Fedora), or `brew install icu4c` (macOS), then pass `-DLIBRAM_WITH_ICU=ON`.
+
 ## Build
 
 Requirements: CMake 3.24+, Ninja, a C++20 compiler, Python 3, Rust 1.95+

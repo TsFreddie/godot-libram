@@ -103,6 +103,21 @@ add_library(libram SHARED ${Libram_SOURCES})
 target_include_directories(libram PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${V8_INCLUDE_DIR}")
 add_dependencies(libram libram_tsbridge_build)
 target_link_libraries(libram PRIVATE godot::cpp "${V8_LIBRARY}" libram_tsbridge)
+
+# The backend-v8 prebuilt leaves v8_enable_i18n_support off. Link the system
+# ICU libraries into libram and expose an ICU-backed Intl bridge in
+# src/icu_bridge.cpp (JavaScript-visible Intl constructors). Set
+# -DLIBRAM_WITH_ICU=OFF for a build without ICU (Intl will be absent again).
+option(LIBRAM_WITH_ICU "Link system ICU for the Intl/Unicode bridge" ON)
+if(LIBRAM_WITH_ICU)
+    find_package(ICU QUIET COMPONENTS uc i18n)
+    if(ICU_FOUND)
+        target_link_libraries(libram PRIVATE ICU::uc ICU::i18n)
+        target_compile_definitions(libram PRIVATE LIBRAM_WITH_ICU=1)
+    else()
+        message(WARNING "ICU not found: building libram without the Intl bridge")
+    endif()
+endif()
 # V8 itself needs threads; the static archive expects the usual platform libraries.
 if(NOT ANDROID)
     target_link_libraries(libram PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
