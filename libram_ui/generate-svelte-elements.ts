@@ -37,7 +37,21 @@ export function generateSvelteElementTypings(): void {
 	out.push("\t[K in keyof T as K extends string ? (T[K] extends Godot.Signal ? `on_${K}` : never) : never]?: T[K] extends Godot.Signal<infer F> ? F : never;");
 	out.push("};");
 	out.push("");
-	out.push("type GodotControlAttributes<T> = Partial<T> & GodotSignalHandlers<T>;");
+	out.push("type GodotThemeOverrides = {");
+	out.push("\t[K in `theme_override_styles-${string}` | `theme_override_styles/${string}`]?: Godot.StyleBox | null | undefined;");
+	out.push("} & {");
+	out.push("\t[K in `theme_override_colors-${string}` | `theme_override_colors/${string}`]?: Godot.Color | null | undefined;");
+	out.push("} & {");
+	out.push("\t[K in `theme_override_constants-${string}` | `theme_override_constants/${string}`]?: number | null | undefined;");
+	out.push("} & {");
+	out.push("\t[K in `theme_override_font_sizes-${string}` | `theme_override_font_sizes/${string}`]?: number | null | undefined;");
+	out.push("} & {");
+	out.push("\t[K in `theme_override_fonts-${string}` | `theme_override_fonts/${string}`]?: Godot.Font | null | undefined;");
+	out.push("} & {");
+	out.push("\t[K in `theme_override_icons-${string}` | `theme_override_icons/${string}`]?: Godot.Texture2D | null | undefined;");
+	out.push("};");
+	out.push("");
+	out.push("type GodotControlAttributes<T> = Partial<T> & GodotSignalHandlers<T> & GodotThemeOverrides;");
 	out.push("");
 	out.push("export interface GodotElements {");
 	for (const name of controls) {

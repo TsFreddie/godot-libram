@@ -8,7 +8,21 @@ type GodotSignalHandlers<T> = {
 	[K in keyof T as K extends string ? (T[K] extends Godot.Signal ? `on_${K}` : never) : never]?: T[K] extends Godot.Signal<infer F> ? F : never;
 };
 
-type GodotControlAttributes<T> = Partial<T> & GodotSignalHandlers<T>;
+type GodotThemeOverrides = {
+	[K in `theme_override_styles-${string}` | `theme_override_styles/${string}`]?: Godot.StyleBox | null | undefined;
+} & {
+	[K in `theme_override_colors-${string}` | `theme_override_colors/${string}`]?: Godot.Color | null | undefined;
+} & {
+	[K in `theme_override_constants-${string}` | `theme_override_constants/${string}`]?: number | null | undefined;
+} & {
+	[K in `theme_override_font_sizes-${string}` | `theme_override_font_sizes/${string}`]?: number | null | undefined;
+} & {
+	[K in `theme_override_fonts-${string}` | `theme_override_fonts/${string}`]?: Godot.Font | null | undefined;
+} & {
+	[K in `theme_override_icons-${string}` | `theme_override_icons/${string}`]?: Godot.Texture2D | null | undefined;
+};
+
+type GodotControlAttributes<T> = Partial<T> & GodotSignalHandlers<T> & GodotThemeOverrides;
 
 export interface GodotElements {
 	"aspectratiocontainer": Godot.AspectRatioContainer;

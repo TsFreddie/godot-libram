@@ -65,7 +65,7 @@ export { default as ChildB } from "./libram_graph_child_b.svelte";
 	write_file(ROOT_SVELTE, """<script lang="ts">
 	import { ChildA, ChildB } from "./libram_graph_barrel.ts";
 </script>
-<vboxcontainer name="RootBox">
+<vboxcontainer name="RootBox" theme_override_constants-separation={14}>
 	<ChildA label="First" />
 	<ChildB label="Second" />
 </vboxcontainer>
@@ -81,6 +81,9 @@ export { default as ChildB } from "./libram_graph_child_b.svelte";
 	for child in host.find_children("*", "Label", true, false):
 		labels.append((child as Label).text)
 	check("svelte barrel mount labels", labels.size() == 2 and labels.has("First") and labels.has("Second"), str(labels))
+
+	var root_box := host.find_child("RootBox", true, false) as VBoxContainer
+	check("theme_override dash mapping", root_box != null and root_box.has_theme_constant_override("separation") and root_box.get_theme_constant("separation") == 14, str(root_box.get_theme_constant("separation") if root_box != null else -1))
 
 	host.queue_free()
 	await process_frame

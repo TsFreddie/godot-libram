@@ -18,6 +18,16 @@ const commentNodes = new WeakSet<object>();
 const listenersByNode = new WeakMap<object, Map<string, Set<any>>>();
 const childrenByNode = new WeakMap<object, RendererNode[]>();
 const parentByNode = new WeakMap<object, RendererNode | null>();
+const attrsByNode = new WeakMap<object, Set<string>>();
+
+function attrsOf(node: object): Set<string> {
+	let set = attrsByNode.get(node);
+	if (!set) {
+		set = new Set();
+		attrsByNode.set(node, set);
+	}
+	return set;
+}
 
 function childrenOf(node: object): RendererNode[] {
 	let children = childrenByNode.get(node);
@@ -109,6 +119,12 @@ function godotClassForTag(name: string): string | null {
 	return null;
 }
 
+const THEME_OVERRIDE_RE = /^(theme_override_(?:styles|colors|constants|font_sizes|fonts|icons))-(.+)$/;
+function normalizePropertyName(key: string): string {
+	const match = THEME_OVERRIDE_RE.exec(key);
+	return match ? `${match[1]}/${match[2]}` : key;
+}
+
 const renderer = createRenderer<RendererNodes>({
 	createFragment() {
 		return new godot.Node();
@@ -143,25 +159,33 @@ const renderer = createRenderer<RendererNodes>({
 	},
 
 	getAttribute(element, name) {
-		if (!element.has_meta(name)) return null;
-		const value = element.get(name);
+		const prop = normalizePropertyName(name);
+		if (!attrsByNode.get(element)?.has(prop)) return null;
+		const value = element.get(prop);
 		return value == null ? null : String(value);
 	},
 
 	setAttribute(element, key, value) {
-		element.set(key, value);
-		element.set_meta(key, true);
+		const prop = normalizePropertyName(key);
+		if (value === undefined) {
+			if (!attrsByNode.get(element)?.delete(prop)) return;
+			const def = godot.ClassDB.class_get_property_default_value(element.get_class(), prop);
+			element.set(prop, def);
+			return;
+		}
+		element.set(prop, value);
+		attrsOf(element).add(prop);
 	},
 
 	removeAttribute(element, name) {
-		if (!element.has_meta(name)) return;
-		const def = godot.ClassDB.class_get_property_default_value(element.get_class(), name);
-		element.set(name, def);
-		element.remove_meta(name);
+		const prop = normalizePropertyName(name);
+		if (!attrsByNode.get(element)?.delete(prop)) return;
+		const def = godot.ClassDB.class_get_property_default_value(element.get_class(), prop);
+		element.set(prop, def);
 	},
 
 	hasAttribute(element, name) {
-		return element.has_meta(name);
+		return attrsByNode.get(element)?.has(normalizePropertyName(name)) ?? false;
 	},
 
 	setText(node, text) {
