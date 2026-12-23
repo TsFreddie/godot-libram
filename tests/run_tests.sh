@@ -23,6 +23,7 @@ TESTS=(
   libram_dynamic_import_runner.gd
   libram_worker_test.gd
   libram_icu_bridge_runner.gd
+  libram_module_graph_test.gd
 )
 
 failed=0

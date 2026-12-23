@@ -674,7 +674,7 @@ void V8Engine::shutdown() {
     }
     engine->bindings_.clear();
     engine->module_cache_.clear();
-    engine->module_paths_.clear();
+    engine->module_identity_paths_.clear();
     engine->module_dependencies_.clear();
     engine->module_dependents_.clear();
     engine->module_mtimes_.clear();
@@ -767,7 +767,7 @@ void V8Engine::dispose_worker() {
     }
     bindings_.clear();
     module_cache_.clear();
-    module_paths_.clear();
+    module_identity_paths_.clear();
     module_dependencies_.clear();
     module_dependents_.clear();
     module_mtimes_.clear();
@@ -962,6 +962,10 @@ void V8Engine::build_globals() {
 #endif
     context()->Global()->Set(context(), v8str(isolate_, "queueMicrotask"),
                               v8::Function::New(context(), queue_microtask_callback).ToLocalChecked()).Check();
+    v8::Local<v8::FunctionTemplate> event_target_tmpl = v8::FunctionTemplate::New(isolate_);
+    event_target_tmpl->SetClassName(v8str(isolate_, "EventTarget"));
+    context()->Global()->Set(context(), v8str(isolate_, "EventTarget"),
+                              event_target_tmpl->GetFunction(context()).ToLocalChecked()).Check();
 }
 
 void V8Engine::queue_microtask_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -1861,12 +1865,12 @@ v8::MaybeLocal<v8::Module> V8Engine::resolve_module_callback(v8::Local<v8::Conte
         isolate->ThrowException(v8::Exception::Error(v8str(isolate, "Libram: the JavaScript runtime is not available")));
         return v8::MaybeLocal<v8::Module>();
     }
-    auto path_found = engine->module_paths_.find(*referrer);
-    if (path_found == engine->module_paths_.end()) {
+    std::string referrer_key;
+    if (!engine->find_module_path(referrer, &referrer_key)) {
         isolate->ThrowException(v8::Exception::Error(v8str(isolate, "Libram: cannot resolve an import from an unknown module")));
         return v8::MaybeLocal<v8::Module>();
     }
-    String referrer_path = String(path_found->second.c_str());
+    String referrer_path = String(referrer_key.c_str());
     String requested = from_v8_string(isolate, specifier);
     if (requested == "godot") return engine->get_godot_module(context);
     String resolved = engine->resolve_specifier(referrer_path, requested);
@@ -1875,34 +1879,24 @@ v8::MaybeLocal<v8::Module> V8Engine::resolve_module_callback(v8::Local<v8::Conte
             v8str(isolate, String("Libram: cannot resolve import \"") + requested + String("\" from ") + referrer_path)));
         return v8::MaybeLocal<v8::Module>();
     }
-    String source;
-    if (!read_module_source(resolved, &source)) {
+    std::string resolved_key = resolved.utf8().get_data();
+    auto cached = engine->module_cache_.find(resolved_key);
+    if (cached == engine->module_cache_.end() || cached->second.IsEmpty()) {
         isolate->ThrowException(v8::Exception::Error(
-            v8str(isolate, String("Libram: imported module not found: ") + resolved)));
+            v8str(isolate, String("Libram: module was not precompiled: ") + resolved)));
         return v8::MaybeLocal<v8::Module>();
     }
-    engine->record_module_dependency(referrer_path.utf8().get_data(), resolved.utf8().get_data());
-    String error;
-    v8::MaybeLocal<v8::Module> module = engine->compile_module_internal(source, resolved, &error);
-    if (module.IsEmpty()) {
-        isolate->ThrowException(v8::Exception::Error(
-            v8str(isolate, error.is_empty() ? String("Libram: failed to compile ") + resolved : error)));
-        return v8::MaybeLocal<v8::Module>();
-    }
-    return module;
+    return cached->second.Get(isolate);
 }
 
 void V8Engine::host_initialize_import_meta_object_callback(v8::Local<v8::Context> context, v8::Local<v8::Module> module, v8::Local<v8::Object> meta) {
     V8Engine *engine = current_engine();
     if (engine == nullptr) return;
     v8::Isolate *isolate = context->GetIsolate();
+    std::string module_key;
     String path;
-    const int module_hash = module->GetIdentityHash();
-    for (auto &entry : engine->module_paths_) {
-        if (entry.first->GetIdentityHash() == module_hash) {
-            path = String(entry.second.c_str());
-            break;
-        }
+    if (engine->find_module_path(module, &module_key)) {
+        path = String(module_key.c_str());
     }
     meta->Set(context, v8str(isolate, "url"), v8str(isolate, path)).Check();
 
@@ -2044,12 +2038,41 @@ String V8Engine::resolve_specifier(const String &referrer_path, const String &sp
     return String();
 }
 
-v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code, const String &path, String *error) {
-    v8::Local<v8::Context> local_context = context();
+void V8Engine::cache_module_entry(const std::string &key, v8::Local<v8::Module> module) {
+    auto existing = module_cache_.find(key);
+    if (existing != module_cache_.end()) {
+        if (isolate_ != nullptr && !existing->second.IsEmpty()) {
+            v8::HandleScope scope(isolate_);
+            const int old_hash = existing->second.Get(isolate_)->GetIdentityHash();
+            auto range = module_identity_paths_.equal_range(old_hash);
+            for (auto it = range.first; it != range.second;) {
+                if (it->second == key) it = module_identity_paths_.erase(it);
+                else ++it;
+            }
+        }
+        existing->second.Reset();
+    }
+    module_cache_[key].Reset(isolate_, module);
+    module_identity_paths_.emplace(module->GetIdentityHash(), key);
+}
+
+bool V8Engine::find_module_path(v8::Local<v8::Module> module, std::string *out_path) const {
+    if (module.IsEmpty()) return false;
+    auto range = module_identity_paths_.equal_range(module->GetIdentityHash());
+    for (auto it = range.first; it != range.second; ++it) {
+        auto cached = module_cache_.find(it->second);
+        if (cached != module_cache_.end() && !cached->second.IsEmpty() && cached->second == module) {
+            if (out_path != nullptr) *out_path = it->second;
+            return true;
+        }
+    }
+    return false;
+}
+
+v8::MaybeLocal<v8::Module> V8Engine::compile_single_module(const String &code, const String &path, String *error) {
     v8::Isolate *isolate = isolate_;
+    v8::EscapableHandleScope scope(isolate);
     std::string key = path.utf8().get_data();
-    auto cached = module_cache_.find(key);
-    if (cached != module_cache_.end() && !cached->second.IsEmpty()) return cached->second.Get(isolate);
 
     String effective_code = code;
     if (path.ends_with(".svelte")) {
@@ -2092,17 +2115,101 @@ v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code,
         if (error != nullptr) *error = try_catch.HasCaught() ? exception_to_string(try_catch) : String("Failed to compile ") + path;
         return v8::MaybeLocal<v8::Module>();
     }
-    module_paths_[*module] = key;
-    module_cache_[key] = v8::Global<v8::Module>(isolate, module);
+    cache_module_entry(key, module);
+    return scope.Escape(module);
+}
 
-    v8::Maybe<bool> instantiated = module->InstantiateModule(local_context, resolve_module_callback);
-    if (instantiated.IsNothing() || !instantiated.FromJust()) {
-        if (error != nullptr) *error = try_catch.HasCaught() ? exception_to_string(try_catch) : String("Failed to instantiate ") + path;
-        // Do not leave a half-initialized module in the cache.
-        erase_module_cache_entry(key);
+v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code, const String &path, String *error) {
+    v8::Local<v8::Context> local_context = context();
+    v8::Isolate *isolate = isolate_;
+    std::string key = path.utf8().get_data();
+    auto cached = module_cache_.find(key);
+    if (cached != module_cache_.end() && !cached->second.IsEmpty()) return cached->second.Get(isolate);
+
+    std::vector<std::string> newly_compiled;
+    std::deque<std::string> worklist;
+    std::unordered_set<std::string> visited;
+
+    auto rollback = [&]() {
+        for (const std::string &compiled_key : newly_compiled) {
+            erase_module_cache_entry(compiled_key);
+        }
+    };
+
+    v8::Local<v8::Module> root_module;
+    if (!compile_single_module(code, path, error).ToLocal(&root_module)) {
         return v8::MaybeLocal<v8::Module>();
     }
-    return module;
+    newly_compiled.push_back(key);
+    visited.insert(key);
+    worklist.push_back(key);
+
+    // Phase 1: compile the entire reachable dependency graph iteratively
+    // before calling InstantiateModule, avoiding re-entrant JS execution
+    // (e.g. Svelte compiler) and nested InstantiateModule calls.
+    while (!worklist.empty()) {
+        const std::string current_key = std::move(worklist.front());
+        worklist.pop_front();
+
+        v8::HandleScope inner_scope(isolate);
+        auto current_it = module_cache_.find(current_key);
+        if (current_it == module_cache_.end() || current_it->second.IsEmpty()) continue;
+        v8::Local<v8::Module> current_module = current_it->second.Get(isolate);
+        String current_path(current_key.c_str());
+
+        v8::Local<v8::FixedArray> requests = current_module->GetModuleRequests();
+        const int request_count = requests->Length();
+        for (int i = 0; i < request_count; ++i) {
+            v8::Local<v8::ModuleRequest> request = requests->Get(local_context, i).As<v8::ModuleRequest>();
+            String requested = from_v8_string(isolate, request->GetSpecifier());
+            if (requested == "godot") {
+                get_godot_module(local_context);
+                continue;
+            }
+            String resolved = resolve_specifier(current_path, requested);
+            if (resolved.is_empty()) {
+                if (error != nullptr) {
+                    *error = String("Libram: cannot resolve import \"") + requested + String("\" from ") + current_path;
+                }
+                rollback();
+                return v8::MaybeLocal<v8::Module>();
+            }
+            std::string resolved_key = resolved.utf8().get_data();
+            record_module_dependency(current_key, resolved_key);
+            auto dep_cached = module_cache_.find(resolved_key);
+            if (dep_cached != module_cache_.end() && !dep_cached->second.IsEmpty()) continue;
+
+            String dep_source;
+            if (!read_module_source(resolved, &dep_source)) {
+                if (error != nullptr) {
+                    *error = String("Libram: imported module not found: ") + resolved;
+                }
+                rollback();
+                return v8::MaybeLocal<v8::Module>();
+            }
+            String dep_error;
+            if (compile_single_module(dep_source, resolved, &dep_error).IsEmpty()) {
+                if (error != nullptr) {
+                    *error = dep_error.is_empty() ? String("Libram: failed to compile ") + resolved : dep_error;
+                }
+                rollback();
+                return v8::MaybeLocal<v8::Module>();
+            }
+            newly_compiled.push_back(resolved_key);
+            if (visited.insert(resolved_key).second) worklist.push_back(resolved_key);
+        }
+    }
+
+    // Phase 2: instantiate the root module once; resolve_module_callback
+    // performs pure cache lookups.
+    v8::TryCatch try_catch(isolate);
+    v8::Maybe<bool> instantiated = root_module->InstantiateModule(local_context, resolve_module_callback);
+    if (instantiated.IsNothing() || !instantiated.FromJust()) {
+        if (error != nullptr) *error = try_catch.HasCaught() ? exception_to_string(try_catch) : String("Failed to instantiate ") + path;
+        rollback();
+        return v8::MaybeLocal<v8::Module>();
+    }
+    return root_module;
 }
 
 void V8Engine::record_module_dependency(const std::string &referrer, const std::string &imported) {
@@ -2116,12 +2223,17 @@ void V8Engine::record_module_dependency(const std::string &referrer, const std::
 void V8Engine::erase_module_cache_entry(const std::string &key) {
     auto cached = module_cache_.find(key);
     if (cached != module_cache_.end()) {
+        if (isolate_ != nullptr && !cached->second.IsEmpty()) {
+            v8::HandleScope scope(isolate_);
+            const int hash = cached->second.Get(isolate_)->GetIdentityHash();
+            auto range = module_identity_paths_.equal_range(hash);
+            for (auto it = range.first; it != range.second;) {
+                if (it->second == key) it = module_identity_paths_.erase(it);
+                else ++it;
+            }
+        }
         cached->second.Reset();
         module_cache_.erase(cached);
-    }
-    for (auto it = module_paths_.begin(); it != module_paths_.end();) {
-        if (it->second == key) it = module_paths_.erase(it);
-        else ++it;
     }
     // Remove incoming dependency edges (parents that import this module).
     auto dependents_it = module_dependents_.find(key);

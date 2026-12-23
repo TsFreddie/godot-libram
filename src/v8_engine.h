@@ -153,7 +153,10 @@ private:
 
     // ES modules: compile a file and resolve its imports (relative paths and
     // res://user:// paths). The returned module is owned by the module cache.
+    v8::MaybeLocal<v8::Module> compile_single_module(const godot::String &code, const godot::String &path, godot::String *error);
     v8::MaybeLocal<v8::Module> compile_module_internal(const godot::String &code, const godot::String &path, godot::String *error);
+    void cache_module_entry(const std::string &key, v8::Local<v8::Module> module);
+    bool find_module_path(v8::Local<v8::Module> module, std::string *out_path) const;
     void record_module_dependency(const std::string &referrer, const std::string &imported);
     void erase_module_cache_entry(const std::string &key);
     v8::Local<v8::Module> get_godot_module(v8::Local<v8::Context> context);
@@ -207,7 +210,7 @@ private:
     std::unordered_map<uint64_t, ObjectBinding *> bindings_;
     std::unordered_map<std::string, v8::Global<v8::Function>> class_constructors_;
     std::unordered_map<std::string, v8::Global<v8::Module>> module_cache_;
-    std::unordered_map<v8::Module *, std::string> module_paths_;
+    std::unordered_multimap<int, std::string> module_identity_paths_;
     std::unordered_map<std::string, std::vector<std::string>> module_dependencies_;
     std::unordered_map<std::string, std::vector<std::string>> module_dependents_;
     std::unordered_map<std::string, uint64_t> module_mtimes_;
