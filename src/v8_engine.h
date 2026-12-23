@@ -134,6 +134,7 @@ private:
     void install_godot_object();
     void install_console();
     void install_value_constructors(v8::Local<v8::Object> godot_object);
+    void install_global_enums(v8::Local<v8::Object> godot_object);
     void report_exception(v8::TryCatch &try_catch, const godot::String &where);
     void set_last_error(const godot::String &message);
     godot::String map_stack_trace(const godot::String &stack_trace) const;

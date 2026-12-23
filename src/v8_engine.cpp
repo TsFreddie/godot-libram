@@ -1,6 +1,7 @@
 #include "v8_engine.h"
 
 #include "svelte_embedded.gen.h"
+#include "godot_enums.gen.h"
 #include "ts_bridge.h"
 #include "v8_debugger.h"
 #include "icu_bridge.h"
@@ -1016,6 +1017,7 @@ void V8Engine::install_godot_object() {
     }
 
     install_value_constructors(godot_object);
+    install_global_enums(godot_object);
     context->Global()->Set(context, v8str(isolate_, "godot"), godot_object).Check();
     context->Global()->Set(context, v8str(isolate_, "print"), godot_object->Get(context, v8str(isolate_, "print")).ToLocalChecked()).Check();
     godot_global_.Reset(isolate_, godot_object);
@@ -1040,6 +1042,58 @@ void V8Engine::install_value_constructors(v8::Local<v8::Object> godot_object) {
         v8::Local<v8::Function> function = v8::Function::New(
             context, value_constructor_callback, v8::External::New(isolate_, const_cast<char *>(type))).ToLocalChecked();
         godot_object->CreateDataProperty(context, v8str(isolate_, type), function).Check();
+    }
+}
+
+void V8Engine::install_global_enums(v8::Local<v8::Object> godot_object) {
+    v8::HandleScope scope(isolate_);
+    v8::Local<v8::Context> ctx = this->context();
+    const auto ro_attr = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete);
+
+    std::unordered_map<std::string, v8::Local<v8::Object>> enum_objects;
+    std::unordered_map<std::string, v8::Local<v8::Object>> ns_objects;
+
+    for (std::size_t i = 0; i < embedded::kGlobalEnumCount; ++i) {
+        const auto &entry = embedded::kGlobalEnums[i];
+        std::string full_name(entry.enum_name);
+        v8::Local<v8::Object> enum_obj;
+        auto it = enum_objects.find(full_name);
+        if (it == enum_objects.end()) {
+            enum_obj = v8::Object::New(isolate_);
+            enum_objects.emplace(full_name, enum_obj);
+            const size_t dot = full_name.find('.');
+            if (dot != std::string::npos) {
+                const std::string ns_name = full_name.substr(0, dot);
+                const std::string sub_name = full_name.substr(dot + 1);
+                v8::Local<v8::Object> ns_obj;
+                auto ns_it = ns_objects.find(ns_name);
+                if (ns_it == ns_objects.end()) {
+                    ns_obj = v8::Object::New(isolate_);
+                    ns_objects.emplace(ns_name, ns_obj);
+                } else {
+                    ns_obj = ns_it->second;
+                }
+                ns_obj->DefineOwnProperty(ctx, v8str(isolate_, sub_name), enum_obj, ro_attr).Check();
+            }
+        } else {
+            enum_obj = it->second;
+        }
+
+        v8::Local<v8::Number> js_val = v8::Number::New(isolate_, static_cast<double>(entry.value));
+        enum_obj->DefineOwnProperty(ctx, v8str(isolate_, entry.value_name), js_val, ro_attr).Check();
+        // Also expose flat @GlobalScope constant on godot (e.g. godot.KEY_MENU).
+        godot_object->DefineOwnProperty(ctx, v8str(isolate_, entry.value_name), js_val, ro_attr).Check();
+    }
+
+    for (auto &pair : enum_objects) {
+        pair.second->SetIntegrityLevel(ctx, v8::IntegrityLevel::kFrozen).Check();
+        if (pair.first.find('.') == std::string::npos) {
+            godot_object->DefineOwnProperty(ctx, v8str(isolate_, pair.first), pair.second, ro_attr).Check();
+        }
+    }
+    for (auto &pair : ns_objects) {
+        pair.second->SetIntegrityLevel(ctx, v8::IntegrityLevel::kFrozen).Check();
+        godot_object->DefineOwnProperty(ctx, v8str(isolate_, pair.first), pair.second, ro_attr).Check();
     }
 }
 
@@ -1318,28 +1372,70 @@ v8::Intercepted V8Engine::global_setter(v8::Local<v8::Name> property, v8::Local<
 v8::Local<v8::Function> V8Engine::make_class_constructor(const std::string &class_name) {
     auto found = class_constructors_.find(class_name);
     if (found != class_constructors_.end()) return found->second.Get(isolate_);
+    v8::EscapableHandleScope scope(isolate_);
+    v8::Local<v8::Context> ctx = this->context();
     char *name_copy = new char[class_name.size() + 1];
     std::memcpy(name_copy, class_name.data(), class_name.size());
     name_copy[class_name.size()] = '\0';
     v8::Local<v8::Function> function = v8::Function::New(
-        context(), class_constructor_callback, v8::External::New(isolate_, name_copy)).ToLocalChecked();
+        ctx, class_constructor_callback, v8::External::New(isolate_, name_copy)).ToLocalChecked();
     function->SetName(v8str(isolate_, class_name));
+    class_constructors_.emplace(class_name, v8::Global<v8::Function>(isolate_, function));
+
+    const StringName class_string(class_name.c_str());
+    v8::Local<v8::Object> prototype_obj;
     v8::Local<v8::Value> prototype_value;
-    if (function->Get(context(), v8str(isolate_, "prototype")).ToLocal(&prototype_value) && prototype_value->IsObject()) {
-        prototype_value.As<v8::Object>()->Set(context(), v8str(isolate_, "__godot_class__"), v8str(isolate_, class_name)).Check();
-        prototype_value.As<v8::Object>()->Set(context(), v8str(isolate_, "name"), v8str(isolate_, class_name)).Check();
-        StringName parent_name = ClassDB::get_parent_class(StringName(class_name.c_str()));
+    const bool has_prototype = function->Get(ctx, v8str(isolate_, "prototype")).ToLocal(&prototype_value) && prototype_value->IsObject();
+    if (has_prototype) {
+        prototype_obj = prototype_value.As<v8::Object>();
+        prototype_obj->Set(ctx, v8str(isolate_, "__godot_class__"), v8str(isolate_, class_name)).Check();
+        prototype_obj->Set(ctx, v8str(isolate_, "name"), v8str(isolate_, class_name)).Check();
+        StringName parent_name = ClassDB::get_parent_class(class_string);
         if (!parent_name.is_empty()) {
             String parent_string = parent_name;
             v8::Local<v8::Function> parent_constructor = make_class_constructor(std::string(parent_string.utf8().get_data()));
+            function->SetPrototype(ctx, parent_constructor).Check();
             v8::Local<v8::Value> parent_prototype;
-            if (parent_constructor->Get(context(), v8str(isolate_, "prototype")).ToLocal(&parent_prototype) && parent_prototype->IsObject()) {
-                prototype_value.As<v8::Object>()->SetPrototype(context(), parent_prototype).Check();
+            if (parent_constructor->Get(ctx, v8str(isolate_, "prototype")).ToLocal(&parent_prototype) && parent_prototype->IsObject()) {
+                prototype_obj->SetPrototype(ctx, parent_prototype).Check();
             }
         }
     }
-    class_constructors_.emplace(class_name, v8::Global<v8::Function>(isolate_, function));
-    return function;
+
+    // Expose class-owned integer constants and nested enum objects on both the
+    // constructor (e.g. Control.SIZE_EXPAND_FILL, Control.SizeFlags.SIZE_EXPAND_FILL)
+    // and non-enumerably on the prototype so singletons/instances inherit them too.
+    const auto ctor_attr = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete);
+    const auto proto_attr = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum | v8::DontDelete);
+
+    PackedStringArray constants = ClassDB::class_get_integer_constant_list(class_string, true);
+    for (int64_t i = 0; i < constants.size(); ++i) {
+        const String const_name = constants[i];
+        const int64_t val = ClassDB::class_get_integer_constant(class_string, StringName(const_name));
+        v8::Local<v8::String> js_key = v8str(isolate_, const_name);
+        v8::Local<v8::Number> js_val = v8::Number::New(isolate_, static_cast<double>(val));
+        function->DefineOwnProperty(ctx, js_key, js_val, ctor_attr).Check();
+        if (has_prototype) prototype_obj->DefineOwnProperty(ctx, js_key, js_val, proto_attr).Check();
+    }
+
+    PackedStringArray enums = ClassDB::class_get_enum_list(class_string, true);
+    for (int64_t i = 0; i < enums.size(); ++i) {
+        const String enum_name = enums[i];
+        const StringName enum_sn(enum_name);
+        v8::Local<v8::Object> enum_obj = v8::Object::New(isolate_);
+        PackedStringArray members = ClassDB::class_get_enum_constants(class_string, enum_sn, true);
+        for (int64_t j = 0; j < members.size(); ++j) {
+            const String member_name = members[j];
+            const int64_t val = ClassDB::class_get_integer_constant(class_string, StringName(member_name));
+            enum_obj->DefineOwnProperty(ctx, v8str(isolate_, member_name), v8::Number::New(isolate_, static_cast<double>(val)), ctor_attr).Check();
+        }
+        enum_obj->SetIntegrityLevel(ctx, v8::IntegrityLevel::kFrozen).Check();
+        v8::Local<v8::String> js_enum_key = v8str(isolate_, enum_name);
+        function->DefineOwnProperty(ctx, js_enum_key, enum_obj, ctor_attr).Check();
+        if (has_prototype) prototype_obj->DefineOwnProperty(ctx, js_enum_key, enum_obj, proto_attr).Check();
+    }
+
+    return scope.Escape(function);
 }
 
 void V8Engine::godot_signal_callback(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -1816,6 +1912,13 @@ void V8Engine::ensure_godot_export_names() {
     for (int64_t index = 0; index < singletons.size(); ++index) add(singletons[index]);
     for (const char *name : {"Vector2", "Vector2i", "Vector3", "Vector3i", "Vector4", "Vector4i", "Color", "Rect2", "Quaternion", "create", "load", "print", "push_error", "push_warning", "singleton", "signal", "tool", "bind", "Bind", "Export", "exportProperty"}) {
         add(String(name));
+    }
+    for (std::size_t i = 0; i < embedded::kGlobalEnumCount; ++i) {
+        const auto &entry = embedded::kGlobalEnums[i];
+        std::string full_name(entry.enum_name);
+        const size_t dot = full_name.find('.');
+        add(String((dot != std::string::npos ? full_name.substr(0, dot) : full_name).c_str()));
+        add(String(entry.value_name));
     }
     add(String("default"));
     add(String("godot"));

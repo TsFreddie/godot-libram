@@ -24,6 +24,7 @@ TESTS=(
   libram_worker_test.gd
   libram_icu_bridge_runner.gd
   libram_module_graph_test.gd
+  libram_enums_test.gd
 )
 
 failed=0
