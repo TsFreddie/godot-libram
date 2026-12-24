@@ -202,6 +202,12 @@ The `ScriptLanguageExtension` profiling hooks are wired to V8's `CpuProfiler`.
 `_profiling_get_accumulated_data()` returns the sampled top-down call tree as
 Godot profiler entries. Per-frame profiling is not implemented yet.
 
+Note: `src/script_language.cpp` includes a compile-time-guarded workaround for
+Godot 4.8's 32-byte vs. 40-byte `ScriptLanguageExtensionProfilingInfo` ABI
+mismatch ([godotengine/godot#121078](https://github.com/godotengine/godot/pull/121078)).
+See [docs/profiling-abi-workaround.md](docs/profiling-abi-workaround.md) before
+upgrading Godot or `godot-cpp`.
+
 ## Debugger
 
 `src/v8_debugger.*` owns a `v8_inspector::V8Inspector` and one Inspector session.

@@ -756,8 +756,59 @@ void JavaScriptLanguage::_reload_tool_script(const Ref<Script> &p_script, bool p
 TypedArray<Dictionary> JavaScriptLanguage::_get_public_functions() const { return TypedArray<Dictionary>(); }
 Dictionary JavaScriptLanguage::_get_public_constants() const { return Dictionary(); }
 TypedArray<Dictionary> JavaScriptLanguage::_get_public_annotations() const { return TypedArray<Dictionary>(); }
+namespace {
+
+// Workaround for upstream Godot 4.8 ABI mismatch (godotengine/godot#121078):
+// Godot's internal ScriptLanguage::ProfilingInfo is 40 bytes (adds uint64_t internal_time),
+// and ScriptLanguageExtension passes that raw pointer directly to GDExtension without
+// converting to the 32-byte ScriptLanguageExtensionProfilingInfo declared in extension_api.json.
+// See docs/profiling-abi-workaround.md before modifying or upgrading godot-cpp.
+struct EngineProfilingInfo40 {
+    godot::StringName signature;
+    uint64_t call_count;
+    uint64_t total_time;
+    uint64_t self_time;
+    uint64_t internal_time;
+};
+
+static_assert(sizeof(EngineProfilingInfo40) == 40, "Expected 40-byte Godot ScriptLanguage::ProfilingInfo layout");
+static_assert(
+    sizeof(godot::ScriptLanguageExtensionProfilingInfo) == 32 ||
+        sizeof(godot::ScriptLanguageExtensionProfilingInfo) == 40,
+    "Unexpected ScriptLanguageExtensionProfilingInfo size; see docs/profiling-abi-workaround.md");
+
+template <typename InfoT = godot::ScriptLanguageExtensionProfilingInfo>
+void write_profiling_entry(
+    InfoT *p_info_array,
+    int32_t index,
+    const godot::String &signature,
+    uint64_t call_count,
+    uint64_t total_time,
+    uint64_t self_time,
+    uint64_t internal_time) {
+    if constexpr (sizeof(InfoT) == 32) {
+        EngineProfilingInfo40 &entry = reinterpret_cast<EngineProfilingInfo40 *>(p_info_array)[index];
+        entry.signature = godot::StringName(signature);
+        entry.call_count = call_count;
+        entry.total_time = total_time;
+        entry.self_time = self_time;
+        entry.internal_time = internal_time;
+    } else {
+        InfoT &entry = p_info_array[index];
+        entry.signature = godot::StringName(signature);
+        entry.call_count = call_count;
+        entry.total_time = total_time;
+        entry.self_time = self_time;
+        if constexpr (requires(InfoT &e) { e.internal_time; }) {
+            entry.internal_time = internal_time;
+        }
+    }
+}
+
+} // namespace
+
 void JavaScriptLanguage::_profiling_start() {
-    if (!V8Engine::is_initialized()) return;
+    if (this != JavaScriptLanguage::get_singleton() || !V8Engine::is_initialized()) return;
     v8::Isolate *isolate = V8Engine::get()->isolate();
     v8::HandleScope scope(isolate);
     if (cpu_profiler_ == nullptr) cpu_profiler_ = v8::CpuProfiler::New(isolate);
@@ -772,7 +823,7 @@ void JavaScriptLanguage::_profiling_start() {
 }
 
 void JavaScriptLanguage::_profiling_stop() {
-    if (!profiling_ || cpu_profiler_ == nullptr) return;
+    if (this != JavaScriptLanguage::get_singleton() || !profiling_ || cpu_profiler_ == nullptr) return;
     v8::Isolate *isolate = V8Engine::get()->isolate();
     v8::HandleScope scope(isolate);
     v8::Local<v8::String> title = v8::String::NewFromUtf8(isolate, "libram", v8::NewStringType::kNormal).ToLocalChecked();
@@ -783,7 +834,7 @@ void JavaScriptLanguage::_profiling_stop() {
 void JavaScriptLanguage::_profiling_set_save_native_calls(bool p_enable) { profile_native_calls_ = p_enable; }
 
 int32_t JavaScriptLanguage::_profiling_get_accumulated_data(ScriptLanguageExtensionProfilingInfo *p_info_array, int32_t p_info_max) {
-    if (p_info_array == nullptr || p_info_max <= 0) return 0;
+    if (this != JavaScriptLanguage::get_singleton() || p_info_array == nullptr || p_info_max <= 0 || !V8Engine::is_initialized()) return 0;
     v8::Isolate *isolate = V8Engine::get()->isolate();
     v8::HandleScope scope(isolate);
     if (cpu_profile_ == nullptr && profiling_ && cpu_profiler_ != nullptr) {
@@ -809,11 +860,9 @@ int32_t JavaScriptLanguage::_profiling_get_accumulated_data(ScriptLanguageExtens
             return;
         }
         const String signature = source + String("::") + String::num_int64(node->GetLineNumber()) + String("::") + function_name;
-        ScriptLanguageExtensionProfilingInfo &info = p_info_array[count++];
-        info.signature = StringName(signature);
-        info.call_count = node->GetHitCount();
-        info.self_time = static_cast<uint64_t>(node->GetHitCount()) * per_sample;
-        info.total_time = info.self_time;
+        const uint64_t hit_count = static_cast<uint64_t>(node->GetHitCount());
+        const uint64_t self_time = hit_count * per_sample;
+        write_profiling_entry(p_info_array, count++, signature, hit_count, self_time, self_time, self_time);
         for (int index = 0; index < node->GetChildrenCount() && count < p_info_max; ++index) visit(node->GetChild(index));
     };
     visit(cpu_profile_->GetTopDownRoot());
@@ -821,6 +870,7 @@ int32_t JavaScriptLanguage::_profiling_get_accumulated_data(ScriptLanguageExtens
 }
 
 // Per-frame (delta) samples are not tracked yet; the accumulated view is populated above.
+// Any future implementation must also populate entries via write_profiling_entry(...) — see docs/profiling-abi-workaround.md.
 int32_t JavaScriptLanguage::_profiling_get_frame_data(ScriptLanguageExtensionProfilingInfo *, int32_t) { return 0; }
 
 void JavaScriptLanguage::sync_debugger_breakpoints() {
