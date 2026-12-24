@@ -1,6 +1,7 @@
 #include "v8_engine.h"
 
 #include "svelte_embedded.gen.h"
+#include "svelte_importer.h"
 #include "godot_enums.gen.h"
 #include "ts_bridge.h"
 #include "v8_debugger.h"
@@ -15,6 +16,7 @@
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/resource_uid.hpp>
 #include <godot_cpp/classes/resource.hpp>
+#include <godot_cpp/classes/script.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/callable_custom.hpp>
@@ -171,6 +173,18 @@ bool read_embedded_svelte_source(const String &path, String *out_source) {
 
 bool read_module_source(const String &path, String *out_source) {
     if (read_embedded_svelte_source(path, out_source)) return true;
+    if (!FileAccess::file_exists(path)) return false;
+    *out_source = FileAccess::get_file_as_string(path);
+    return true;
+}
+
+bool read_module_source_or_precompiled(const String &path, String *out_source, bool *out_precompiled) {
+    if (out_precompiled != nullptr) *out_precompiled = false;
+    if (read_embedded_svelte_source(path, out_source)) return true;
+    if (path.ends_with(".svelte") && load_precompiled_svelte(path, V8Engine::is_hot_reload_enabled(), out_source)) {
+        if (out_precompiled != nullptr) *out_precompiled = true;
+        return true;
+    }
     if (!FileAccess::file_exists(path)) return false;
     *out_source = FileAccess::get_file_as_string(path);
     return true;
@@ -684,6 +698,8 @@ void V8Engine::shutdown() {
     engine->hmr_accept_callbacks_.clear();
     engine->godot_module_.Reset();
     engine->godot_global_.Reset();
+    engine->object_template_.Reset();
+    engine->class_properties_.clear();
     engine->class_constructors_.clear();
     engine->value_constructors_.clear();
     engine->method_targets_.clear();
@@ -777,6 +793,8 @@ void V8Engine::dispose_worker() {
     hmr_accept_callbacks_.clear();
     godot_module_.Reset();
     godot_global_.Reset();
+    object_template_.Reset();
+    class_properties_.clear();
     class_constructors_.clear();
     value_constructors_.clear();
     method_targets_.clear();
@@ -1098,12 +1116,18 @@ void V8Engine::install_global_enums(v8::Local<v8::Object> godot_object) {
 }
 
 v8::Local<v8::ObjectTemplate> V8Engine::make_object_template() {
-    v8::Local<v8::ObjectTemplate> object_template = v8::ObjectTemplate::New(isolate_);
-    object_template->SetInternalFieldCount(1);
-    object_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
-        object_getter, object_setter, object_query, nullptr, object_enumerator,
-        v8::Local<v8::Value>(), v8::PropertyHandlerFlags::kNonMasking));
-    return object_template;
+    if (object_template_.IsEmpty()) {
+        v8::Local<v8::ObjectTemplate> object_template = v8::ObjectTemplate::New(isolate_);
+        object_template->SetInternalFieldCount(1);
+        const auto flags = static_cast<v8::PropertyHandlerFlags>(
+            static_cast<int>(v8::PropertyHandlerFlags::kNonMasking) |
+            static_cast<int>(v8::PropertyHandlerFlags::kOnlyInterceptStrings));
+        object_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
+            object_getter, object_setter, object_query, nullptr, object_enumerator,
+            v8::Local<v8::Value>(), flags));
+        object_template_.Reset(isolate_, object_template);
+    }
+    return object_template_.Get(isolate_);
 }
 
 v8::Local<v8::Object> V8Engine::wrap_object(Object *object) {
@@ -1159,15 +1183,59 @@ Object *V8Engine::unwrap_object(v8::Local<v8::Value> value) {
 
 bool V8Engine::object_has_property(Object *object, const StringName &name) const {
     if (object == nullptr) return false;
-    // Use the class database, not Object::get_property_list(): the latter also
-    // contains properties contributed by a JavaScript script instance. Those
-    // must stay JS own properties; forwarding them through Object::set would
-    // call the script instance again and recurse.
-    TypedArray<Dictionary> properties = ClassDB::class_get_property_list(object->get_class(), false);
-    for (int64_t index = 0; index < properties.size(); ++index) {
-        Dictionary property = properties[index];
-        if (StringName(property["name"]) == name) return true;
+    // Fast path: cache native ClassDB properties per class to avoid rebuilding
+    // a TypedArray<Dictionary> on every property lookup or miss.
+    const String class_str = object->get_class();
+    CharString class_utf8 = class_str.utf8();
+    std::string class_key(class_utf8.get_data(), static_cast<size_t>(class_utf8.length()));
+    auto cached = class_properties_.find(class_key);
+    if (cached == class_properties_.end()) {
+        std::unordered_set<std::string> prop_set;
+        TypedArray<Dictionary> properties = ClassDB::class_get_property_list(class_str, false);
+        prop_set.reserve(static_cast<size_t>(properties.size()));
+        for (int64_t index = 0; index < properties.size(); ++index) {
+            Dictionary property = properties[index];
+            String prop_name = property["name"];
+            if (prop_name.is_empty()) continue;
+            CharString prop_utf8 = prop_name.utf8();
+            prop_set.emplace(prop_utf8.get_data(), static_cast<size_t>(prop_utf8.length()));
+        }
+        cached = class_properties_.emplace(std::move(class_key), std::move(prop_set)).first;
     }
+
+    const String name_str(name);
+    CharString name_utf8 = name_str.utf8();
+    std::string name_key(name_utf8.get_data(), static_cast<size_t>(name_utf8.length()));
+    if (cached->second.find(name_key) != cached->second.end()) return true;
+
+    // Safe fallbacks on ClassDB miss: keep non-JS script properties and dynamic
+    // '/'-scoped per-instance properties (e.g. shader_parameter/*, theme_override_*/*)
+    // discoverable without ever calling Object::get_property_list() on JS/Svelte
+    // script instances (which would recurse into the script instance).
+    Variant script_var = object->get_script();
+    bool is_js_script = false;
+    if (script_var.get_type() == Variant::OBJECT) {
+        Script *script = Object::cast_to<Script>(script_var);
+        if (script != nullptr) {
+            is_js_script = script->is_class("JavaScriptScript") || script->is_class("SvelteScript");
+            if (!is_js_script) {
+                TypedArray<Dictionary> script_props = script->get_script_property_list();
+                for (int64_t index = 0; index < script_props.size(); ++index) {
+                    Dictionary property = script_props[index];
+                    if (StringName(property["name"]) == name) return true;
+                }
+            }
+        }
+    }
+
+    if (!is_js_script && name_key.find('/') != std::string::npos) {
+        TypedArray<Dictionary> instance_props = object->get_property_list();
+        for (int64_t index = 0; index < instance_props.size(); ++index) {
+            Dictionary property = instance_props[index];
+            if (StringName(property["name"]) == name) return true;
+        }
+    }
+
     return false;
 }
 
@@ -2028,13 +2096,14 @@ bool V8Engine::hmr_reload_module(const String &path) {
     v8::Global<v8::Function> callback = std::move(found->second);
     hmr_accept_callbacks_.erase(found);
 
-    const String source = FileAccess::get_file_as_string(path);
-    if (source.is_empty()) {
+    String source;
+    bool precompiled = false;
+    if (!read_module_source_or_precompiled(path, &source, &precompiled) || source.is_empty()) {
         hmr_accept_callbacks_[key] = std::move(callback);
         return true;
     }
     String error;
-    v8::Global<v8::Object> namespace_object = compile_module(source, path, &error);
+    v8::Global<v8::Object> namespace_object = compile_module(source, path, &error, precompiled);
     if (namespace_object.IsEmpty()) {
         UtilityFunctions::push_error("Libram: hot reload failed for ", path, ": ", error);
         hmr_accept_callbacks_[key] = std::move(callback);
@@ -2083,13 +2152,14 @@ v8::MaybeLocal<v8::Promise> V8Engine::host_import_module_dynamically_callback(
         return promise;
     }
     String source;
-    if (!read_module_source(resolved, &source)) {
+    bool precompiled = false;
+    if (!read_module_source_or_precompiled(resolved, &source, &precompiled)) {
         resolver->Reject(context, v8::Exception::Error(v8str(isolate, String("Libram: imported module not found: ") + resolved))).Check();
         return promise;
     }
 
     String error;
-    v8::Global<v8::Object> namespace_object = engine->compile_module(source, resolved, &error);
+    v8::Global<v8::Object> namespace_object = engine->compile_module(source, resolved, &error, precompiled);
     if (namespace_object.IsEmpty()) {
         resolver->Reject(context, v8::Exception::Error(v8str(isolate, error.is_empty() ? String("Libram: failed to evaluate module") : error))).Check();
         return promise;
@@ -2172,13 +2242,13 @@ bool V8Engine::find_module_path(v8::Local<v8::Module> module, std::string *out_p
     return false;
 }
 
-v8::MaybeLocal<v8::Module> V8Engine::compile_single_module(const String &code, const String &path, String *error) {
+v8::MaybeLocal<v8::Module> V8Engine::compile_single_module(const String &code, const String &path, String *error, bool precompiled) {
     v8::Isolate *isolate = isolate_;
     v8::EscapableHandleScope scope(isolate);
     std::string key = path.utf8().get_data();
 
     String effective_code = code;
-    if (path.ends_with(".svelte")) {
+    if (!precompiled && path.ends_with(".svelte")) {
         String compiled_svelte;
         String svelte_error;
         if (!compile_svelte(effective_code, path, &compiled_svelte, &svelte_error, V8Engine::is_hot_reload_enabled())) {
@@ -2200,7 +2270,7 @@ v8::MaybeLocal<v8::Module> V8Engine::compile_single_module(const String &code, c
 
     // Keep the modification time even if compilation fails, so a broken file
     // is not retried every frame. The next save changes the timestamp again.
-    if (path.begins_with("res://") || path.begins_with("user://")) {
+    if ((path.begins_with("res://") || path.begins_with("user://")) && FileAccess::file_exists(path)) {
         const uint64_t mtime = FileAccess::get_modified_time(path);
         if (mtime != 0) module_mtimes_[key] = mtime;
         const String hash = FileAccess::get_md5(path);
@@ -2222,7 +2292,7 @@ v8::MaybeLocal<v8::Module> V8Engine::compile_single_module(const String &code, c
     return scope.Escape(module);
 }
 
-v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code, const String &path, String *error) {
+v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code, const String &path, String *error, bool precompiled) {
     v8::Local<v8::Context> local_context = context();
     v8::Isolate *isolate = isolate_;
     std::string key = path.utf8().get_data();
@@ -2240,7 +2310,7 @@ v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code,
     };
 
     v8::Local<v8::Module> root_module;
-    if (!compile_single_module(code, path, error).ToLocal(&root_module)) {
+    if (!compile_single_module(code, path, error, precompiled).ToLocal(&root_module)) {
         return v8::MaybeLocal<v8::Module>();
     }
     newly_compiled.push_back(key);
@@ -2283,7 +2353,8 @@ v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code,
             if (dep_cached != module_cache_.end() && !dep_cached->second.IsEmpty()) continue;
 
             String dep_source;
-            if (!read_module_source(resolved, &dep_source)) {
+            bool dep_precompiled = false;
+            if (!read_module_source_or_precompiled(resolved, &dep_source, &dep_precompiled)) {
                 if (error != nullptr) {
                     *error = String("Libram: imported module not found: ") + resolved;
                 }
@@ -2291,7 +2362,7 @@ v8::MaybeLocal<v8::Module> V8Engine::compile_module_internal(const String &code,
                 return v8::MaybeLocal<v8::Module>();
             }
             String dep_error;
-            if (compile_single_module(dep_source, resolved, &dep_error).IsEmpty()) {
+            if (compile_single_module(dep_source, resolved, &dep_error, dep_precompiled).IsEmpty()) {
                 if (error != nullptr) {
                     *error = dep_error.is_empty() ? String("Libram: failed to compile ") + resolved : dep_error;
                 }
@@ -2426,11 +2497,11 @@ Variant V8Engine::eval_module(const String &code, const String &path) {
     return to_variant(default_value);
 }
 
-v8::Global<v8::Object> V8Engine::compile_module(const String &code, const String &path, String *error) {
+v8::Global<v8::Object> V8Engine::compile_module(const String &code, const String &path, String *error, bool precompiled) {
     v8::HandleScope scope(isolate_);
     v8::Context::Scope context_scope(context());
     v8::Local<v8::Module> module;
-    if (!compile_module_internal(code, path, error).ToLocal(&module)) {
+    if (!compile_module_internal(code, path, error, precompiled).ToLocal(&module)) {
         return v8::Global<v8::Object>();
     }
     v8::TryCatch try_catch(isolate_);
@@ -2502,13 +2573,14 @@ bool V8Engine::mount_svelte(godot::Control *target, const String &path, v8::Glob
         resolved_path = ResourceUID::uid_to_path(path);
         if (resolved_path.is_empty()) resolved_path = path;
     }
-    const String source = FileAccess::get_file_as_string(resolved_path);
-    if (source.is_empty()) {
+    String source;
+    bool precompiled = false;
+    if (!read_module_source_or_precompiled(resolved_path, &source, &precompiled) || source.is_empty()) {
         if (error != nullptr) *error = String("Libram: Svelte component not found at ") + path;
         return false;
     }
     String module_error;
-    v8::Global<v8::Object> module_namespace = compile_module(source, resolved_path, &module_error);
+    v8::Global<v8::Object> module_namespace = compile_module(source, resolved_path, &module_error, precompiled);
     if (module_namespace.IsEmpty()) {
         if (error != nullptr) *error = module_error.is_empty() ? String("Libram: failed to load Svelte component ") + resolved_path : module_error;
         return false;

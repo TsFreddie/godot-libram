@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace libram {
@@ -62,7 +63,7 @@ public:
 
     // Compiles and evaluates an ES module, returning its namespace object.
     // Used by the .js ScriptLanguage integration. Empty on error.
-    v8::Global<v8::Object> compile_module(const godot::String &code, const godot::String &path, godot::String *error);
+    v8::Global<v8::Object> compile_module(const godot::String &code, const godot::String &path, godot::String *error, bool precompiled = false);
 
     // Drops a cached module, its transitive dependents, and everything keyed
     // to their paths, so editing any module in the graph recompiles the whole
@@ -154,8 +155,8 @@ private:
 
     // ES modules: compile a file and resolve its imports (relative paths and
     // res://user:// paths). The returned module is owned by the module cache.
-    v8::MaybeLocal<v8::Module> compile_single_module(const godot::String &code, const godot::String &path, godot::String *error);
-    v8::MaybeLocal<v8::Module> compile_module_internal(const godot::String &code, const godot::String &path, godot::String *error);
+    v8::MaybeLocal<v8::Module> compile_single_module(const godot::String &code, const godot::String &path, godot::String *error, bool precompiled = false);
+    v8::MaybeLocal<v8::Module> compile_module_internal(const godot::String &code, const godot::String &path, godot::String *error, bool precompiled = false);
     void cache_module_entry(const std::string &key, v8::Local<v8::Module> module);
     bool find_module_path(v8::Local<v8::Module> module, std::string *out_path) const;
     void record_module_dependency(const std::string &referrer, const std::string &imported);
@@ -209,6 +210,8 @@ private:
     v8::ArrayBuffer::Allocator *allocator_ = nullptr;
 
     std::unordered_map<uint64_t, ObjectBinding *> bindings_;
+    v8::Global<v8::ObjectTemplate> object_template_;
+    mutable std::unordered_map<std::string, std::unordered_set<std::string>> class_properties_;
     std::unordered_map<std::string, v8::Global<v8::Function>> class_constructors_;
     std::unordered_map<std::string, v8::Global<v8::Module>> module_cache_;
     std::unordered_multimap<int, std::string> module_identity_paths_;

@@ -40,17 +40,12 @@ function childrenOf(node: object): RendererNode[] {
 
 function updateParentText(parent: RendererNode): void {
 	if (!(parent instanceof godot.Node)) return;
+	if (!("text" in parent)) return;
 	let value = "";
 	for (const child of childrenOf(parent)) {
 		if (textNodes.has(child)) value += (child as TextNode).text;
 	}
-	const properties = parent.get_property_list();
-	for (const property of properties) {
-		if (property.name === "text") {
-			parent.set("text", value);
-			return;
-		}
-	}
+	parent.set("text", value);
 }
 
 function detach(node: RendererNode): void {
@@ -99,11 +94,26 @@ function insertNode(parent: RendererNodes["element"] | RendererNodes["fragment"]
 
 	if (node instanceof godot.Node && parent instanceof godot.Node) {
 		parent.add_child(node);
-		let godot_index = 0;
-		for (let i = 0; i < index; i++) {
-			if (siblings[i] instanceof godot.Node) godot_index++;
+		let hasGodotSiblingAfter = false;
+		for (let i = index + 1; i < siblings.length; i++) {
+			const sibling = siblings[i];
+			if (!textNodes.has(sibling) && !commentNodes.has(sibling) && sibling instanceof godot.Node) {
+				hasGodotSiblingAfter = true;
+				break;
+			}
 		}
-		parent.move_child(node, godot_index);
+		if (hasGodotSiblingAfter) {
+			let godot_index = 0;
+			for (let i = 0; i < index; i++) {
+				const sibling = siblings[i];
+				if (!textNodes.has(sibling) && !commentNodes.has(sibling) && sibling instanceof godot.Node) {
+					godot_index++;
+				}
+			}
+			if (godot_index < parent.get_child_count() - 1) {
+				parent.move_child(node, godot_index);
+			}
+		}
 	}
 	if (textNodes.has(node)) updateParentText(parent);
 }
@@ -113,10 +123,19 @@ for (const name of Object.keys(godot)) {
 	godotClassesByLowerName.set(name.toLowerCase(), name);
 }
 
-function godotClassForTag(name: string): string | null {
+const ctorByTag = new Map<string, (new () => godot.Control) | null>();
+
+function getGodotConstructor(name: string): (new () => godot.Control) | null {
+	const cached = ctorByTag.get(name);
+	if (cached !== undefined) return cached;
 	const candidate = godotClassesByLowerName.get(name.replace(/[-_]/g, "").toLowerCase());
-	if (candidate && godot.ClassDB.class_exists(candidate)) return candidate;
-	return null;
+	let ctor: (new () => godot.Control) | null = null;
+	if (candidate && godot.ClassDB.class_exists(candidate)) {
+		const value = (godot as any)[candidate];
+		if (typeof value === "function") ctor = value as new () => godot.Control;
+	}
+	ctorByTag.set(name, ctor);
+	return ctor;
 }
 
 const THEME_OVERRIDE_RE = /^(theme_override_(?:styles|colors|constants|font_sizes|fonts|icons))-(.+)$/;
@@ -137,11 +156,8 @@ const renderer = createRenderer<RendererNodes>({
 	},
 
 	createElement(name) {
-		const class_name = godotClassForTag(name);
-		if (class_name !== null) {
-			const constructor = (godot as any)[class_name];
-			if (typeof constructor === "function") return new constructor() as godot.Control;
-		}
+		const constructor = getGodotConstructor(name);
+		if (constructor !== null) return new constructor();
 		return new godot.Control();
 	},
 
